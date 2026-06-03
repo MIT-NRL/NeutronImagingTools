@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neutron-imaging-tools"
+version = "0.1.0"
+description = "Utilities for neutron radiography, tomography, filtering, normalization, and reconstruction workflows."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "imageio",
+    "lmfit",
+    "matplotlib",
+    "numpy",
+    "scikit-image",
+    "scipy",
+    "tifffile",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+fast = ["numba"]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
