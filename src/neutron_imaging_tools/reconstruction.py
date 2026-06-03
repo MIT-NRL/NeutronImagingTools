@@ -2,13 +2,940 @@
 
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, Mapping
 
 import imageio.v2 as imageio
 import numpy as np
 from tqdm import tqdm
 
-from .io import save_reconstructed_slices
+from .alignment import FlatShiftMinSmoothedFromCoordinates, shift_image
+from .filtering import remove_gammas
+from .io import (
+    _infer_tag_key_map,
+    get_tiff_tags,
+    import_tiff_stack,
+    save_reconstructed_slices,
+)
+from .utils import bin_2d_array_fast
+
+
+@dataclass
+class TomographyData:
+    """Container for projection data and metadata used by reconstruction helpers."""
+
+    projections: np.ndarray
+    white_field: np.ndarray | None = None
+    dark_field: np.ndarray | None = None
+    angles: np.ndarray | None = None
+    metadata: dict[str, Any] | None = None
+    white_metadata: dict[str, Any] | None = None
+    dark_metadata: dict[str, Any] | None = None
+    tif_tags: dict[str, Any] | None = None
+    white_shifted: np.ndarray | None = None
+    white_shift: tuple[float, float] | None = None
+
+
+@dataclass
+class LeapGeometryInfo:
+    """Small summary of LEAP geometry settings estimated from projection data."""
+
+    model: Any
+    center_col: float | None = None
+    tilt_degrees: float | None = None
+    pixel_height: float | None = None
+    pixel_width: float | None = None
+
+
+@dataclass
+class ReconChunkResult:
+    """Result returned by ``reconstruct_leap_chunk``."""
+
+    recon: np.ndarray
+    recon_core: np.ndarray
+    slice_start: int
+    slice_end: int
+    expanded_start: int
+    expanded_end: int
+    pad_before: int
+    pad_after: int
+    row_range: Any
+    model: Any
+    fbp_recon: np.ndarray | None = None
+
+
+def load_reconstruction_config(path):
+    """Load a JSON reconstruction configuration file."""
+    with Path(path).open("r") as f:
+        return json.load(f)
+
+
+def save_reconstruction_config(config, path, *, indent=2):
+    """Write a reconstruction configuration dictionary to JSON."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        json.dump(config, f, indent=indent)
+        f.write("\n")
+    return path
+
+
+def merge_config(base, overrides=None):
+    """Return a recursive merge of ``base`` and ``overrides`` dictionaries."""
+    result = dict(base)
+    if overrides is None:
+        return result
+
+    for key, value in overrides.items():
+        if isinstance(value, Mapping) and isinstance(result.get(key), Mapping):
+            result[key] = merge_config(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def slice_from_pair(pair, scale=1):
+    """Create a Python ``slice`` from ``[start, stop]`` with optional integer scaling."""
+    if pair is None:
+        return slice(None)
+    if len(pair) != 2:
+        raise ValueError("slice pairs must contain exactly [start, stop]")
+
+    scale = int(scale)
+    if scale < 1:
+        raise ValueError("scale must be >= 1")
+
+    start, stop = pair
+    start = None if start is None else int(start) // scale
+    stop = None if stop is None else int(stop) // scale
+    return slice(start, stop)
+
+
+def crop2d_from_config(crop, binning=(1, 1)):
+    """Build a 2D ``np.index_exp`` crop from dict or pair-list configuration."""
+    ybin, xbin = tuple(binning)
+    if crop is None:
+        return np.index_exp[:, :]
+    if isinstance(crop, Mapping):
+        y_pair = crop.get("y")
+        x_pair = crop.get("x")
+    else:
+        y_pair, x_pair = crop
+    return np.index_exp[slice_from_pair(y_pair, ybin), slice_from_pair(x_pair, xbin)]
+
+
+def crop3d_from_config(crop, binning=(1, 1)):
+    """Build a 3D ``np.index_exp`` crop for ``(z, y, x)`` volumes."""
+    ybin, xbin = tuple(binning)
+    if crop is None:
+        return np.index_exp[:, :, :]
+    if isinstance(crop, Mapping):
+        z_pair = crop.get("z")
+        y_pair = crop.get("y")
+        x_pair = crop.get("x")
+    else:
+        z_pair, y_pair, x_pair = crop
+    return np.index_exp[
+        slice_from_pair(z_pair, 1),
+        slice_from_pair(y_pair, ybin),
+        slice_from_pair(x_pair, xbin),
+    ]
+
+
+def scale_roi_yx(roi, binning=(1, 1)):
+    """Scale ``[y0, x0, y1, x1]`` ROI coordinates by ``(ybin, xbin)``."""
+    ybin, xbin = tuple(binning)
+    y0, x0, y1, x1 = roi
+    return [
+        None if y0 is None else int(y0) // ybin,
+        None if x0 is None else int(x0) // xbin,
+        None if y1 is None else int(y1) // ybin,
+        None if x1 is None else int(x1) // xbin,
+    ]
+
+
+def scale_points_yx(points_yx, binning=(1, 1)):
+    """Scale ``(y, x)`` points by ``(ybin, xbin)`` for binned images."""
+    ybin, xbin = tuple(binning)
+    return [(float(y) / ybin, float(x) / xbin) for y, x in points_yx]
+
+
+def odd_size_from_binning(base_size, bin_factor):
+    """Scale a filter size by binning while keeping the result positive and odd."""
+    scaled = base_size / float(bin_factor)
+    odd = max(1, int(round(scaled)))
+    if odd % 2 == 0:
+        lower = max(1, odd - 1)
+        upper = odd + 1
+        odd = lower if abs(lower - scaled) <= abs(upper - scaled) else upper
+    return odd
+
+
+def load_test_images(
+    data_dir,
+    *,
+    file_pattern="StackTomo*.tif",
+    max_images=6,
+    crop_region=None,
+    binning=(1, 1),
+    dtype=None,
+    ncore=None,
+):
+    """Load a small binned TIFF subset for interactive crop/filter testing."""
+    data_dir = Path(data_dir)
+    files = sorted(data_dir.glob(file_pattern))
+    if max_images is not None:
+        files = files[:max_images]
+    if not files:
+        raise FileNotFoundError(f"No files found in '{data_dir}' matching pattern '{file_pattern}'")
+
+    images = []
+    for file in files:
+        image = imageio.imread(file)
+        if crop_region is not None:
+            image = image[crop_region]
+        image = bin_2d_array_fast(image, binning, ncore=ncore)
+        if dtype is not None:
+            image = image.astype(dtype, copy=False)
+        images.append(image)
+    return np.asarray(images)
+
+
+def read_tiff_metadata(
+    data_dir,
+    *,
+    file_pattern="StackTomo*.tif",
+    skip_files=1,
+    max_files=None,
+    metadata_fields=None,
+    show_progress=True,
+):
+    """Read TIFF tags and parsed metadata fields without loading image arrays."""
+    data_dir = Path(data_dir)
+    if skip_files < 1:
+        raise ValueError("skip_files must be >= 1")
+
+    files = sorted(data_dir.glob(file_pattern))[::skip_files]
+    if max_files is not None:
+        files = files[:max_files]
+    if not files:
+        raise FileNotFoundError(f"No files found in '{data_dir}' matching pattern '{file_pattern}'")
+
+    if metadata_fields is None:
+        metadata_fields = {
+            "angle": ["angle", "rotation", "theta"],
+            "reactor_power_thm": ["reactor", "power", "thm", "thermal"],
+            "reactor_power_6": ["reactor", "power", "6"],
+        }
+
+    metadata = {
+        "files": files,
+        "tif_tags": [],
+        "tag_key_map": {},
+        "matched_tag_key_per_file": [],
+    }
+    for field in metadata_fields:
+        metadata[field] = np.full(len(files), np.nan, dtype=float)
+
+    file_iter = tqdm(files, desc="Reading TIFF tags") if show_progress else files
+    for i, file in enumerate(file_iter):
+        tags = get_tiff_tags(file)
+        metadata["tif_tags"].append(tags)
+
+        if i == 0:
+            metadata["tag_key_map"] = _infer_tag_key_map(tags, metadata_fields)
+
+        file_key_map = _infer_tag_key_map(tags, metadata_fields)
+        metadata["matched_tag_key_per_file"].append(file_key_map)
+        for field, tag_key in file_key_map.items():
+            if tag_key is not None:
+                metadata[field][i] = _extract_first_float(tags.get(tag_key))
+
+    return metadata
+
+
+def load_tomography_inputs(config, *, ncore=None):
+    """Load projection, white-field, and dark-field stacks from a config dictionary.
+
+    ``skip_files`` and ``max_files`` apply only to projection files. Use
+    ``white_skip_files``/``dark_skip_files`` or ``white_max_files``/``dark_max_files``
+    to explicitly thin background stacks.
+    """
+    data_dir = Path(config["data_dir"])
+    binning = tuple(config.get("binning", (1, 1)))
+    crop_region = crop2d_from_config(config.get("crop"), binning=(1, 1))
+    skip_files = config.get("skip_files", 1)
+    max_files = config.get("max_files")
+    dtype = np.dtype(config.get("dtype", "uint16"))
+    file_workers = config.get("file_workers", 1)
+    use_fast_binning = config.get("use_fast_binning", True)
+    metadata_fields = config.get(
+        "metadata_fields",
+        {
+            "angle": ["angle", "rotation", "theta"],
+            "reactor_power_thm": ["reactor", "power", "thm", "thermal"],
+            "reactor_power_6": ["reactor", "power", "6"],
+        },
+    )
+
+    projections, metadata = import_tiff_stack(
+        data_dir=data_dir,
+        file_pattern=config.get("projection_pattern", "StackTomo*.tif"),
+        crop_region=crop_region,
+        binning=binning,
+        skip_files=skip_files,
+        max_files=max_files,
+        dtype=dtype,
+        include_tags=True,
+        metadata_fields=metadata_fields,
+        print_preview=config.get("print_preview", False),
+        require_confirm=config.get("require_confirm", False),
+        use_fast_binning=use_fast_binning,
+        ncore=ncore,
+        file_workers=file_workers,
+    )
+
+    white_field, white_metadata = import_tiff_stack(
+        data_dir=data_dir,
+        file_pattern=config.get("white_pattern", "WhiteField*.tif"),
+        crop_region=crop_region,
+        binning=binning,
+        skip_files=config.get("white_skip_files", 1),
+        max_files=config.get("white_max_files"),
+        dtype=dtype,
+        include_tags=False,
+        metadata_fields={},
+        print_preview=config.get("print_preview", False),
+        require_confirm=False,
+        use_fast_binning=use_fast_binning,
+        ncore=ncore,
+        file_workers=file_workers,
+    )
+
+    dark_field, dark_metadata = import_tiff_stack(
+        data_dir=data_dir,
+        file_pattern=config.get("dark_pattern", "DarkField*.tif"),
+        crop_region=crop_region,
+        binning=binning,
+        skip_files=config.get("dark_skip_files", 1),
+        max_files=config.get("dark_max_files"),
+        dtype=dtype,
+        include_tags=False,
+        metadata_fields={},
+        print_preview=config.get("print_preview", False),
+        require_confirm=False,
+        use_fast_binning=use_fast_binning,
+        ncore=ncore,
+        file_workers=file_workers,
+    )
+
+    num_proj = projections.shape[0]
+    angles = np.asarray(metadata.get("angle", np.zeros(num_proj)), dtype=np.float32)
+    first_file = metadata["files"][0]
+    tif_tags_list = metadata.get("tif_tags")
+    tif_tags = tif_tags_list[0] if tif_tags_list else get_tiff_tags(first_file)
+
+    return TomographyData(
+        projections=projections,
+        white_field=white_field,
+        dark_field=dark_field,
+        angles=angles,
+        metadata=metadata,
+        white_metadata=white_metadata,
+        dark_metadata=dark_metadata,
+        tif_tags=tif_tags,
+    )
+
+
+def summarize_angles(angles):
+    """Return basic angle-sampling statistics for a tomography scan."""
+    angles = np.asarray(angles, dtype=float)
+    finite_angles = angles[np.isfinite(angles)]
+
+    summary = {
+        "num_projections": int(angles.size),
+        "num_finite_angles": int(finite_angles.size),
+        "min_angle": None,
+        "max_angle": None,
+        "angle_range": None,
+        "mean_step": None,
+        "median_step": None,
+        "min_step": None,
+        "max_step": None,
+        "direction": "unknown",
+    }
+    if finite_angles.size == 0:
+        return summary
+
+    diffs = np.diff(finite_angles)
+    nonzero_diffs = diffs[np.abs(diffs) > 0]
+
+    summary["min_angle"] = float(np.min(finite_angles))
+    summary["max_angle"] = float(np.max(finite_angles))
+    summary["angle_range"] = float(np.max(finite_angles) - np.min(finite_angles))
+    if nonzero_diffs.size:
+        summary["mean_step"] = float(np.mean(nonzero_diffs))
+        summary["median_step"] = float(np.median(nonzero_diffs))
+        summary["min_step"] = float(np.min(nonzero_diffs))
+        summary["max_step"] = float(np.max(nonzero_diffs))
+        if np.all(nonzero_diffs > 0):
+            summary["direction"] = "increasing"
+        elif np.all(nonzero_diffs < 0):
+            summary["direction"] = "decreasing"
+        else:
+            summary["direction"] = "mixed"
+    return summary
+
+
+def print_angle_summary(angles):
+    """Print a concise angle-sampling summary and return it as a dictionary."""
+    summary = summarize_angles(angles)
+    print("Angle summary")
+    print(f"  projections:   {summary['num_projections']}")
+    print(f"  finite angles: {summary['num_finite_angles']}")
+    print(f"  range:         {summary['min_angle']} to {summary['max_angle']} deg")
+    print(f"  span:          {summary['angle_range']} deg")
+    print(f"  mean step:     {summary['mean_step']} deg")
+    print(f"  median step:   {summary['median_step']} deg")
+    print(f"  min/max step:  {summary['min_step']} / {summary['max_step']} deg")
+    print(f"  direction:     {summary['direction']}")
+    return summary
+
+
+def print_tiff_metadata_summary(data, fields=("angle", "reactor_power_thm", "reactor_power_6")):
+    """Print TIFF tag keys, raw first/last values, and parsed summaries for metadata fields."""
+    metadata = data if isinstance(data, Mapping) else data.metadata or {}
+    tags = metadata.get("tif_tags") or []
+    tag_key_map = metadata.get("tag_key_map") or {}
+    matched_maps = metadata.get("matched_tag_key_per_file") or []
+
+    if not tags:
+        print("No TIFF tags found in metadata.")
+        return {}
+
+    summaries = {}
+    print("TIFF metadata summary")
+    for field in fields:
+        first_key = None
+        last_key = None
+        if matched_maps:
+            first_key = matched_maps[0].get(field)
+            last_key = matched_maps[-1].get(field)
+        if first_key is None:
+            first_key = tag_key_map.get(field)
+        if last_key is None:
+            last_key = first_key
+
+        values = np.asarray(metadata.get(field, []), dtype=float)
+        finite_values = values[np.isfinite(values)]
+        first_raw = tags[0].get(first_key) if first_key is not None else None
+        last_raw = tags[-1].get(last_key) if last_key is not None else None
+
+        summary = {
+            "tag_key_first": first_key,
+            "tag_key_last": last_key,
+            "raw_first": first_raw,
+            "raw_last": last_raw,
+            "num_values": int(values.size),
+            "num_finite_values": int(finite_values.size),
+            "min": None if finite_values.size == 0 else float(np.min(finite_values)),
+            "max": None if finite_values.size == 0 else float(np.max(finite_values)),
+        }
+
+        diffs = np.diff(finite_values)
+        nonzero_diffs = diffs[np.abs(diffs) > 0]
+        summary["median_step"] = None if nonzero_diffs.size == 0 else float(np.median(nonzero_diffs))
+        summary["mean_step"] = None if nonzero_diffs.size == 0 else float(np.mean(nonzero_diffs))
+        summaries[field] = summary
+
+        print(f"  {field}:")
+        print(f"    tag key:       {first_key}")
+        if last_key != first_key:
+            print(f"    last tag key:  {last_key}")
+        print(f"    first raw:     {first_raw}")
+        print(f"    last raw:      {last_raw}")
+        print(f"    finite values: {summary['num_finite_values']} / {summary['num_values']}")
+        print(f"    min/max:       {summary['min']} / {summary['max']}")
+        print(f"    median step:   {summary['median_step']}")
+        print(f"    mean step:     {summary['mean_step']}")
+
+    return summaries
+
+
+def filter_tomography_gammas(data, *, size=7, ncore=None, fields=("white_field", "dark_field", "projections")):
+    """Apply gamma/zinger filtering to selected arrays in ``TomographyData``."""
+    updates = {}
+    for field in fields:
+        image = getattr(data, field)
+        if image is not None:
+            updates[field] = remove_gammas(image, size=size, ncore=ncore)
+    return replace(data, **updates)
+
+
+def align_whitefield_from_points(
+    data,
+    spot_clicks_yx,
+    *,
+    projection_index=0,
+    coordinates_are_binned=True,
+    binning=(1, 1),
+    save_fig=None,
+    **alignment_kwargs,
+):
+    """Estimate and apply a white-field shift using known defect seed points."""
+    if data.white_field is None:
+        raise ValueError("data.white_field is required for white-field alignment")
+
+    spots = spot_clicks_yx if coordinates_are_binned else scale_points_yx(spot_clicks_yx, binning)
+    white_median = np.median(data.white_field, axis=0)
+    dy, dx = FlatShiftMinSmoothedFromCoordinates(
+        data.projections[projection_index],
+        white_median,
+        spot_clicks_yx=spots,
+        shift_image_fn=shift_image,
+        save_fig=save_fig,
+        **alignment_kwargs,
+    )
+    white_shifted = shift_image(white_median, shift=(dy, dx))
+    return replace(data, white_shifted=white_shifted, white_shift=(dy, dx))
+
+
+def normalize_white_dark(data, *, averaging="median", ncore=None):
+    """Normalize projections with TomoPy using shifted white field and dark-field stack."""
+    try:
+        import tomopy as tp
+    except ImportError as exc:
+        raise ImportError("normalize_white_dark requires tomopy to be installed") from exc
+
+    if data.white_field is None or data.dark_field is None:
+        raise ValueError("data.white_field and data.dark_field are required")
+
+    white = data.white_shifted
+    if white is None:
+        white = np.median(data.white_field, axis=0)
+
+    projections = tp.normalize(
+        data.projections,
+        white,
+        data.dark_field,
+        averaging=averaging,
+        ncore=ncore,
+    )
+    return replace(data, projections=projections)
+
+
+def normalize_beam_roi(data, roi, *, binning=(1, 1), roi_is_binned=False, ncore=None):
+    """Normalize projection intensity fluctuations using a TomoPy ROI."""
+    try:
+        import tomopy as tp
+    except ImportError as exc:
+        raise ImportError("normalize_beam_roi requires tomopy to be installed") from exc
+
+    scaled_roi = list(roi) if roi_is_binned else scale_roi_yx(roi, binning)
+    projections = tp.normalize_roi(data.projections, roi=scaled_roi, ncore=ncore)
+    return replace(data, projections=projections)
+
+
+def remove_tomography_stripes(
+    projections,
+    *,
+    snr=1.5,
+    la_size=241,
+    sm_size=31,
+    ncore=None,
+    binning=(1, 1),
+    sizes_are_binned=False,
+    **kwargs,
+):
+    """Apply TomoPy ``remove_all_stripe`` with optional binning-scaled window sizes."""
+    try:
+        import tomopy as tp
+    except ImportError as exc:
+        raise ImportError("remove_tomography_stripes requires tomopy to be installed") from exc
+
+    _, xbin = tuple(binning)
+    if not sizes_are_binned:
+        la_size = odd_size_from_binning(la_size, xbin)
+        sm_size = odd_size_from_binning(sm_size, xbin)
+
+    return tp.remove_all_stripe(
+        projections,
+        snr=snr,
+        la_size=la_size,
+        sm_size=sm_size,
+        ncore=ncore,
+        **kwargs,
+    )
+
+
+def linearize_projections(projections, *, ncore=None):
+    """Convert transmission projections to attenuation projections with TomoPy."""
+    try:
+        import tomopy as tp
+    except ImportError as exc:
+        raise ImportError("linearize_projections requires tomopy to be installed") from exc
+    return tp.minus_log(projections, ncore=ncore)
+
+
+def preprocess_for_reconstruction(
+    data,
+    *,
+    stripe_kwargs=None,
+    beam_roi=None,
+    beam_roi_is_binned=False,
+    binning=(1, 1),
+    ncore=None,
+):
+    """Run common post-normalization preprocessing: beam ROI, stripe removal, and ``minus_log``."""
+    if beam_roi is not None:
+        data = normalize_beam_roi(
+            data,
+            beam_roi,
+            binning=binning,
+            roi_is_binned=beam_roi_is_binned,
+            ncore=ncore,
+        )
+
+    stripe_kwargs = {} if stripe_kwargs is None else dict(stripe_kwargs)
+    projections = remove_tomography_stripes(
+        data.projections,
+        binning=binning,
+        ncore=ncore,
+        **stripe_kwargs,
+    )
+    projections = linearize_projections(projections, ncore=ncore)
+    return replace(data, projections=projections)
+
+
+def _extract_first_float(value):
+    if value is None:
+        return np.nan
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    pattern = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
+    text = str(value).strip()
+    if ":" in text:
+        matches = re.findall(pattern, text.rsplit(":", 1)[-1])
+        if matches:
+            return float(matches[-1])
+    matches = re.findall(pattern, text)
+    return float(matches[-1]) if matches else np.nan
+
+
+def pixel_size_from_tiff_tags(tif_tags, *, ybin=1, xbin=1, tag="65040", unit_scale=1 / 1000):
+    """Extract binned ``(pixel_height, pixel_width)`` in mm from TIFF tags."""
+    if tif_tags is None:
+        raise ValueError("tif_tags are required to infer pixel size")
+
+    raw = None
+    for key, value in tif_tags.items():
+        if str(key) == str(tag):
+            raw = value
+            break
+    if raw is None:
+        raise KeyError(f"Could not find TIFF pixel-size tag {tag!r}")
+
+    base = _extract_first_float(raw)
+    if not np.isfinite(base):
+        raise ValueError(f"Could not parse a numeric pixel size from tag {tag!r}: {raw!r}")
+    return float(base) * ybin * unit_scale, float(base) * xbin * unit_scale
+
+
+def create_leap_model(
+    projections,
+    angles,
+    *,
+    pixel_height,
+    pixel_width,
+    geometry="parallel",
+    center_row=None,
+    center_col=None,
+    conebeam_kwargs=None,
+):
+    """Create a LEAP tomographic model from projection shape and angles."""
+    try:
+        import leapctype as leap
+    except ImportError as exc:
+        raise ImportError("create_leap_model requires leapctype to be installed") from exc
+
+    num_angles, num_rows, num_cols = projections.shape
+    center_row = 0.5 * (num_rows - 1) if center_row is None else center_row
+    center_col = 0.5 * (num_cols - 1) if center_col is None else center_col
+    phis = np.asarray(angles, dtype=np.float32)
+
+    model = leap.tomographicModels()
+    if geometry == "parallel":
+        model.set_parallelbeam(
+            numAngles=num_angles,
+            numRows=num_rows,
+            numCols=num_cols,
+            pixelHeight=float(pixel_height),
+            pixelWidth=float(pixel_width),
+            centerRow=center_row,
+            centerCol=center_col,
+            phis=phis,
+        )
+    elif geometry == "cone":
+        conebeam_kwargs = {} if conebeam_kwargs is None else dict(conebeam_kwargs)
+        model.set_conebeam(
+            numAngles=num_angles,
+            numRows=num_rows,
+            numCols=num_cols,
+            pixelHeight=float(pixel_height),
+            pixelWidth=float(pixel_width),
+            centerRow=center_row,
+            centerCol=center_col,
+            phis=phis,
+            **conebeam_kwargs,
+        )
+    else:
+        raise ValueError("geometry must be 'parallel' or 'cone'")
+
+    return model
+
+
+def create_leap_model_from_data(data, *, binning=(1, 1), pixel_size_tag="65040", unit_scale=1 / 1000, **kwargs):
+    """Create a LEAP model from ``TomographyData`` and TIFF pixel-size metadata."""
+    ybin, xbin = tuple(binning)
+    pixel_height, pixel_width = pixel_size_from_tiff_tags(
+        data.tif_tags,
+        ybin=ybin,
+        xbin=xbin,
+        tag=pixel_size_tag,
+        unit_scale=unit_scale,
+    )
+    model = create_leap_model(
+        data.projections,
+        data.angles,
+        pixel_height=pixel_height,
+        pixel_width=pixel_width,
+        **kwargs,
+    )
+    return LeapGeometryInfo(
+        model=model,
+        pixel_height=pixel_height,
+        pixel_width=pixel_width,
+    )
+
+
+def estimate_leap_center_and_tilt(model, projections, *, estimate_center=True, estimate_tilt=True):
+    """Estimate LEAP center column and detector tilt from processed projections."""
+    center_col = None
+    tilt_degrees = None
+
+    if estimate_center:
+        model.set_centerCol(0.0)
+        model.find_centerCol(projections)
+        center_col = float(model.get_centerCol())
+
+    model.set_default_volume()
+    if estimate_tilt:
+        tilt_degrees = float(model.estimate_tilt(projections))
+
+    return center_col, tilt_degrees
+
+
+def apply_leap_center_and_tilt(model, *, center_col=None, tilt_degrees=None):
+    """Apply fixed center column and detector tilt to a LEAP model."""
+    if center_col is not None:
+        model.set_centerCol(float(center_col))
+
+    model.set_default_volume()
+
+    if tilt_degrees is not None:
+        if hasattr(model, "convert_to_modularbeam"):
+            model.convert_to_modularbeam()
+        else:
+            model.convert_parallelbeam_to_modularbeam()
+        model.rotate_detector(float(tilt_degrees))
+
+    return model
+
+
+def prepare_leap_geometry(
+    data,
+    *,
+    binning=(1, 1),
+    estimate_center=True,
+    estimate_tilt=True,
+    center_col=None,
+    tilt_degrees=None,
+    **model_kwargs,
+):
+    """Create a LEAP model, optionally estimate geometry, then apply fixed geometry."""
+    info = create_leap_model_from_data(data, binning=binning, **model_kwargs)
+    estimated_center, estimated_tilt = estimate_leap_center_and_tilt(
+        info.model,
+        data.projections,
+        estimate_center=estimate_center and center_col is None,
+        estimate_tilt=estimate_tilt and tilt_degrees is None,
+    )
+    center_col = estimated_center if center_col is None else center_col
+    tilt_degrees = estimated_tilt if tilt_degrees is None else tilt_degrees
+    apply_leap_center_and_tilt(info.model, center_col=center_col, tilt_degrees=tilt_degrees)
+    return replace(info, center_col=center_col, tilt_degrees=tilt_degrees)
+
+
+def reconstruct_leap_preview_slice(model, projections, *, slice_index, coord="z"):
+    """Reconstruct a single LEAP FBP preview slice."""
+    return model.FBP_slice(projections, islice=int(slice_index), coord=coord)
+
+
+def compute_chunk_layout(total_slices, *, target_chunks=None, chunk_size=None):
+    """Compute ``(chunk_size, num_chunks)`` for chunked reconstruction."""
+    if chunk_size is None:
+        if target_chunks is None:
+            raise ValueError("Provide either chunk_size or target_chunks")
+        chunk_size = max(1, int(total_slices) // int(target_chunks))
+    chunk_size = int(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1")
+    num_chunks = (int(total_slices) + chunk_size - 1) // chunk_size
+    return chunk_size, num_chunks
+
+
+def run_leap_iterative_method(
+    model,
+    proj_chunk,
+    recon_chunk,
+    *,
+    method,
+    num_iter,
+    filters=None,
+    preconditioner="SQS",
+    num_subsets=1,
+    num_tv=1,
+    mask=None,
+    **kwargs,
+):
+    """Run a supported LEAP iterative method on an initialized reconstruction chunk."""
+    method = method.upper()
+    if method in ("NONE", "FBP"):
+        return recon_chunk
+    if method == "RWLS":
+        return model.RWLS(proj_chunk, recon_chunk, int(num_iter), filters, preconditioner=preconditioner, **kwargs)
+    if method == "SIRT":
+        return model.SIRT(proj_chunk, f=recon_chunk, numIter=int(num_iter), mask=mask, **kwargs)
+    if method == "MLTR":
+        return model.MLTR(proj_chunk, recon_chunk, int(num_iter), numSubsets=int(num_subsets), filters=filters, **kwargs)
+    if method == "ASDPOCS":
+        return model.ASDPOCS(
+            proj_chunk,
+            f=recon_chunk,
+            numIter=int(num_iter),
+            numSubsets=int(num_subsets),
+            numTV=int(num_tv),
+            filters=filters,
+            **kwargs,
+        )
+    raise ValueError("method must be one of 'FBP', 'RWLS', 'SIRT', 'MLTR', or 'ASDPOCS'")
+
+
+def reconstruct_leap_chunk(
+    model,
+    projections,
+    *,
+    slice_start,
+    chunk_size,
+    pad_each=10,
+    iterative_method=None,
+    num_iter=0,
+    filters=None,
+    preconditioner="SQS",
+    keep_fbp=False,
+    **iterative_kwargs,
+):
+    """Reconstruct one padded z chunk with LEAP FBP and optional iterative refinement."""
+    try:
+        import leapctype as leap
+    except ImportError as exc:
+        raise ImportError("reconstruct_leap_chunk requires leapctype to be installed") from exc
+
+    z = model.z_samples()
+    total_slices = z.size
+    slice_start = int(slice_start)
+    slice_end = min(total_slices - 1, slice_start + int(chunk_size) - 1)
+    num_z = slice_end - slice_start + 1
+    if num_z <= 0:
+        raise ValueError("Requested chunk has no slices")
+
+    pad_each = int(pad_each)
+    pad_before = min(pad_each, slice_start)
+    pad_after = min(pad_each, (total_slices - 1) - slice_end)
+    expanded_start = slice_start - pad_before
+    expanded_end = slice_end + pad_after
+    num_z_expanded = expanded_end - expanded_start + 1
+
+    chunk_model = leap.tomographicModels()
+    chunk_model.copy_parameters(model)
+    chunk_model.set_numZ(num_z_expanded)
+    chunk_model.set_offsetZ(chunk_model.get_offsetZ() + z[expanded_start] - chunk_model.get_z0())
+
+    row_range = chunk_model.rowRangeNeededForBackprojection()
+    proj_chunk = chunk_model.cropProjections(row_range, None, projections)
+
+    recon_chunk = chunk_model.allocate_volume()
+    recon_chunk = chunk_model.FBP(proj_chunk, recon_chunk)
+    fbp_recon = recon_chunk.copy() if keep_fbp else None
+
+    if iterative_method is not None and int(num_iter) > 0:
+        recon_chunk = run_leap_iterative_method(
+            chunk_model,
+            proj_chunk,
+            recon_chunk,
+            method=iterative_method,
+            num_iter=num_iter,
+            filters=filters,
+            preconditioner=preconditioner,
+            **iterative_kwargs,
+        )
+
+    pad_end = recon_chunk.shape[0] - pad_after if pad_after > 0 else recon_chunk.shape[0]
+    recon_core = recon_chunk[pad_before:pad_end]
+
+    return ReconChunkResult(
+        recon=recon_chunk,
+        recon_core=recon_core,
+        slice_start=slice_start,
+        slice_end=slice_end,
+        expanded_start=expanded_start,
+        expanded_end=expanded_end,
+        pad_before=pad_before,
+        pad_after=pad_after,
+        row_range=row_range,
+        model=chunk_model,
+        fbp_recon=fbp_recon,
+    )
+
+
+def crop_reconstruction_volume(recon, crop, *, binning=(1, 1)):
+    """Apply a config-style ``(z, y, x)`` crop to a reconstruction volume."""
+    return recon[crop3d_from_config(crop, binning=binning)]
+
+
+def save_reconstruction_chunk(
+    recon,
+    *,
+    output_dir,
+    base_filename="recon",
+    start_index=0,
+    crop=None,
+    binning=(1, 1),
+    save_confirm=False,
+):
+    """Optionally crop and save a reconstruction chunk as numbered TIFF slices."""
+    recon_to_save = crop_reconstruction_volume(recon, crop, binning=binning) if crop is not None else recon
+    save_reconstructed_slices(
+        recon_to_save,
+        output_dir=output_dir,
+        base_filename=base_filename,
+        save_confirm=save_confirm,
+        start_index=start_index,
+    )
+    return recon_to_save
 
 
 def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_pattern="*.tif", base_filename="binned"):
@@ -39,18 +966,15 @@ def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_
         print(f"No files found in {input_dir} matching pattern '{file_pattern}'.")
         return
 
-    # Read one image to get size and dtype
     sample_image = imageio.imread(file_list[0])
     height, width = sample_image.shape
     dtype = sample_image.dtype
 
-    # Crop height and width to binning size
     cropped_height = height - (height % y_bin)
     cropped_width = width - (width % x_bin)
     total_images = total_files
     total_voxels = total_images * cropped_height * cropped_width
 
-    # New sizes
     new_z = total_images // z_bin
     new_y = cropped_height // y_bin
     new_x = cropped_width // x_bin
@@ -69,13 +993,12 @@ def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_
     print(f"Estimated total output size: {total_output_size_gb:.2f} GB\n")
 
     confirm = input("Proceed with binning and saving? (y/n): ")
-    if confirm.lower() != 'y':
+    if confirm.lower() != "y":
         print("Operation cancelled.")
         return
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Process in z chunks
     chunk_size = z_bin
     n_chunks = total_files // chunk_size
     output_index = 0
@@ -83,14 +1006,8 @@ def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_
     for chunk_idx in tqdm(range(n_chunks), desc="Binning 3D volume"):
         chunk_files = file_list[chunk_idx * chunk_size:(chunk_idx + 1) * chunk_size]
         stack = np.stack([imageio.imread(f) for f in chunk_files], axis=0)
-
-        # Crop stack to match binning
         stack = stack[:, :cropped_height, :cropped_width]
-
-        # Bin in y and x, average in z
-        binned_stack = stack.mean(axis=0).reshape(
-            (new_y, y_bin, new_x, x_bin)
-        ).mean(axis=(1, 3))
+        binned_stack = stack.mean(axis=0).reshape((new_y, y_bin, new_x, x_bin)).mean(axis=(1, 3))
 
         output_file = output_dir / f"{base_filename}_{output_index:04d}.tif"
         imageio.imwrite(output_file, binned_stack.astype(dtype))
@@ -99,4 +1016,44 @@ def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_
     print(f"\nBinning complete. {output_index} files saved to {output_dir}.")
 
 
-__all__ = ["bin_reconstruction_volume_3d", "save_reconstructed_slices"]
+__all__ = [
+    "TomographyData",
+    "LeapGeometryInfo",
+    "ReconChunkResult",
+    "load_reconstruction_config",
+    "save_reconstruction_config",
+    "merge_config",
+    "slice_from_pair",
+    "crop2d_from_config",
+    "crop3d_from_config",
+    "scale_roi_yx",
+    "scale_points_yx",
+    "odd_size_from_binning",
+    "load_test_images",
+    "read_tiff_metadata",
+    "load_tomography_inputs",
+    "summarize_angles",
+    "print_angle_summary",
+    "print_tiff_metadata_summary",
+    "filter_tomography_gammas",
+    "align_whitefield_from_points",
+    "normalize_white_dark",
+    "normalize_beam_roi",
+    "remove_tomography_stripes",
+    "linearize_projections",
+    "preprocess_for_reconstruction",
+    "pixel_size_from_tiff_tags",
+    "create_leap_model",
+    "create_leap_model_from_data",
+    "estimate_leap_center_and_tilt",
+    "apply_leap_center_and_tilt",
+    "prepare_leap_geometry",
+    "reconstruct_leap_preview_slice",
+    "compute_chunk_layout",
+    "run_leap_iterative_method",
+    "reconstruct_leap_chunk",
+    "crop_reconstruction_volume",
+    "save_reconstruction_chunk",
+    "bin_reconstruction_volume_3d",
+    "save_reconstructed_slices",
+]
