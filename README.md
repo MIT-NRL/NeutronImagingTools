@@ -15,10 +15,10 @@ src/neutron_imaging_tools/
 ├── alignment.py        # image shifting and flat-field alignment tools
 ├── dark_field.py       # dark-field FFT processing
 ├── utils.py            # shared utilities
-└── _legacy.py          # current implementation kept intact during the package split
+└── _legacy.py          # compatibility imports for older notebooks/scripts
 ```
 
-The public modules currently re-export functions from `_legacy.py`. This keeps the existing working implementation intact while giving the project a clean package structure for future refactoring.
+The public modules now contain the working implementations directly. `_legacy.py` remains as a small compatibility shim for older notebooks or scripts that imported from the pre-split module.
 
 ## Example imports
 
