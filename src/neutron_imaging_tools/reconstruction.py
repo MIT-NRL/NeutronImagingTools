@@ -13,13 +13,15 @@ import numpy as np
 from tqdm import tqdm
 
 from .alignment import FlatShiftMinSmoothedFromCoordinates, shift_image
-from .filtering import remove_gammas
+from .filtering import remove_outliers
 from .io import (
     _infer_tag_key_map,
     get_tiff_tags,
     import_tiff_stack,
     save_reconstructed_slices,
 )
+from .merging import combine_images
+from .normalization import normalize
 from .utils import bin_2d_array_fast
 
 
@@ -37,6 +39,8 @@ class TomographyData:
     tif_tags: dict[str, Any] | None = None
     white_shifted: np.ndarray | None = None
     white_shift: tuple[float, float] | None = None
+    white_combined: np.ndarray | None = None
+    dark_combined: np.ndarray | None = None
 
 
 @dataclass
@@ -465,14 +469,136 @@ def print_tiff_metadata_summary(data, fields=("angle", "reactor_power_thm", "rea
     return summaries
 
 
-def filter_tomography_gammas(data, *, size=7, ncore=None, fields=("white_field", "dark_field", "projections")):
-    """Apply gamma/zinger filtering to selected arrays in ``TomographyData``."""
+def filter_tomography_outliers(
+    data,
+    *,
+    size=5,
+    dif="auto",
+    sigma_multiplier=8.0,
+    backend="auto",
+    threshold_mode="shared",
+    calibration_frames=8,
+    ncore=None,
+    fields=("white_combined", "dark_combined", "projections"),
+    reference_method="mad_adaptive",
+    reference_method_kwargs=None,
+    return_diagnostics=False,
+):
+    """Combine references and selectively filter tomography outliers.
+
+    Repeated white and dark images are combined before filtering. Projection
+    angles are never merged; each projection receives an independent spatial
+    filter using a shared automatically measured threshold by default. Call
+    this before white-field alignment and normalization.
+    """
+    reference_fields = {"white_combined", "dark_combined"}
+    if reference_fields.intersection(fields) and (
+        data.white_combined is None or data.dark_combined is None
+    ):
+        data = combine_tomography_references(
+            data,
+            method=reference_method,
+            method_kwargs=reference_method_kwargs,
+        )
+
     updates = {}
+    diagnostics = {}
     for field in fields:
         image = getattr(data, field)
         if image is not None:
-            updates[field] = remove_gammas(image, size=size, ncore=ncore)
-    return replace(data, **updates)
+            updates[field], diagnostics[field] = remove_outliers(
+                image,
+                size=size,
+                dif=dif,
+                sigma_multiplier=sigma_multiplier,
+                backend=backend,
+                threshold_mode=threshold_mode,
+                calibration_frames=calibration_frames,
+                ncore=ncore,
+                return_diagnostics=True,
+            )
+
+    if "white_combined" in updates:
+        updates["white_shifted"] = None
+        updates["white_shift"] = None
+    filtered = replace(data, **updates)
+    if return_diagnostics:
+        return filtered, diagnostics
+    return filtered
+
+
+def filter_tomography_gammas(
+    data,
+    *,
+    size=5,
+    ncore=None,
+    fields=("white_combined", "dark_combined", "projections"),
+    **kwargs,
+):
+    """Compatibility name for :func:`filter_tomography_outliers`."""
+    return filter_tomography_outliers(
+        data,
+        size=size,
+        ncore=ncore,
+        fields=fields,
+        **kwargs,
+    )
+
+
+def combine_tomography_references(
+    data,
+    *,
+    method="mad_adaptive",
+    white_method=None,
+    dark_method=None,
+    method_kwargs=None,
+    white_method_kwargs=None,
+    dark_method_kwargs=None,
+):
+    """Combine repeated tomography white and dark reference images.
+
+    Tomography projections are not combined because each projection normally
+    represents a different angle. Only repeated white and dark references are
+    reduced. By default both references use ``mad_adaptive``; method-specific
+    overrides are available when deliberately comparing unmatched processing.
+
+    The returned ``TomographyData`` preserves the original reference stacks in
+    ``white_field`` and ``dark_field`` and stores their 2-D reductions in
+    ``white_combined`` and ``dark_combined``.
+    """
+    if data.white_field is None or data.dark_field is None:
+        raise ValueError("data.white_field and data.dark_field are required")
+
+    white_method = method if white_method is None else white_method
+    dark_method = method if dark_method is None else dark_method
+    white_method_kwargs = (
+        method_kwargs
+        if white_method_kwargs is None
+        else white_method_kwargs
+    )
+    dark_method_kwargs = (
+        method_kwargs
+        if dark_method_kwargs is None
+        else dark_method_kwargs
+    )
+
+    white_combined = combine_images(
+        data.white_field,
+        method=white_method,
+        **({} if white_method_kwargs is None else white_method_kwargs),
+    )
+    dark_combined = combine_images(
+        data.dark_field,
+        method=dark_method,
+        **({} if dark_method_kwargs is None else dark_method_kwargs),
+    )
+    return replace(
+        data,
+        white_combined=np.asarray(white_combined, dtype=np.float32),
+        dark_combined=np.asarray(dark_combined, dtype=np.float32),
+        white_shifted=None,
+        white_shift=None,
+    )
 
 
 def align_whitefield_from_points(
@@ -483,48 +609,127 @@ def align_whitefield_from_points(
     coordinates_are_binned=True,
     binning=(1, 1),
     save_fig=None,
+    white_method="mad_adaptive",
+    white_method_kwargs=None,
     **alignment_kwargs,
 ):
-    """Estimate and apply a white-field shift using known defect seed points."""
+    """Estimate and apply a shift to the combined white-field image.
+
+    If :func:`combine_tomography_references` has already been called, its
+    ``white_combined`` result is used directly. Otherwise the white-field stack
+    is combined here with ``white_method`` before alignment.
+    """
     if data.white_field is None:
         raise ValueError("data.white_field is required for white-field alignment")
 
     spots = spot_clicks_yx if coordinates_are_binned else scale_points_yx(spot_clicks_yx, binning)
-    white_median = np.median(data.white_field, axis=0)
+    white_combined = data.white_combined
+    if white_combined is None:
+        white_combined = combine_images(
+            data.white_field,
+            method=white_method,
+            **({} if white_method_kwargs is None else white_method_kwargs),
+        )
     dy, dx = FlatShiftMinSmoothedFromCoordinates(
         data.projections[projection_index],
-        white_median,
+        white_combined,
         spot_clicks_yx=spots,
         shift_image_fn=shift_image,
         save_fig=save_fig,
         **alignment_kwargs,
     )
-    white_shifted = shift_image(white_median, shift=(dy, dx))
-    return replace(data, white_shifted=white_shifted, white_shift=(dy, dx))
+    white_shifted = shift_image(white_combined, shift=(dy, dx))
+    return replace(
+        data,
+        white_combined=np.asarray(white_combined, dtype=np.float32),
+        white_shifted=white_shifted,
+        white_shift=(dy, dx),
+    )
 
 
-def normalize_white_dark(data, *, averaging="median", ncore=None):
-    """Normalize projections with TomoPy using shifted white field and dark-field stack."""
-    try:
-        import tomopy as tp
-    except ImportError as exc:
-        raise ImportError("normalize_white_dark requires tomopy to be installed") from exc
+def normalize_white_dark(
+    data,
+    *,
+    method="mad_adaptive",
+    white_method=None,
+    dark_method=None,
+    method_kwargs=None,
+    white_method_kwargs=None,
+    dark_method_kwargs=None,
+    averaging=None,
+    ncore=None,
+):
+    """Combine references and normalize tomography projections.
 
+    The default applies matched ``mad_adaptive`` merging to repeated white and
+    dark fields. A previously aligned ``white_shifted`` image takes precedence.
+    ``averaging`` is retained as a compatibility alias for older calls using
+    ``"mean"`` or ``"median"``; ``ncore`` is accepted but no longer needed.
+    """
     if data.white_field is None or data.dark_field is None:
         raise ValueError("data.white_field and data.dark_field are required")
 
+    if averaging is not None:
+        method = averaging
+        previous_shift = data.white_shift
+        had_shifted_white = data.white_shifted is not None
+        data = combine_tomography_references(data, method=method)
+        if had_shifted_white and previous_shift is not None:
+            data = replace(
+                data,
+                white_shifted=shift_image(
+                    data.white_combined,
+                    shift=previous_shift,
+                ),
+                white_shift=previous_shift,
+            )
+
+    white_method = method if white_method is None else white_method
+    dark_method = method if dark_method is None else dark_method
+    white_method_kwargs = (
+        method_kwargs
+        if white_method_kwargs is None
+        else white_method_kwargs
+    )
+    dark_method_kwargs = (
+        method_kwargs
+        if dark_method_kwargs is None
+        else dark_method_kwargs
+    )
+
+    white_combined = data.white_combined
+    if white_combined is None:
+        white_combined = combine_images(
+            data.white_field,
+            method=white_method,
+            **({} if white_method_kwargs is None else white_method_kwargs),
+        )
+
+    dark_combined = data.dark_combined
+    if dark_combined is None:
+        dark_combined = combine_images(
+            data.dark_field,
+            method=dark_method,
+            **({} if dark_method_kwargs is None else dark_method_kwargs),
+        )
+
+    data = replace(
+        data,
+        white_combined=np.asarray(white_combined, dtype=np.float32),
+        dark_combined=np.asarray(dark_combined, dtype=np.float32),
+    )
+
     white = data.white_shifted
     if white is None:
-        white = np.median(data.white_field, axis=0)
+        white = data.white_combined
+    dark = data.dark_combined
 
-    projections = tp.normalize(
-        data.projections,
-        white,
-        data.dark_field,
-        averaging=averaging,
-        ncore=ncore,
+    projections = normalize(
+        np.asarray(data.projections, dtype=np.float32),
+        np.asarray(white, dtype=np.float32),
+        np.asarray(dark, dtype=np.float32),
     )
-    return replace(data, projections=projections)
+    return replace(data, projections=np.asarray(projections, dtype=np.float32))
 
 
 def normalize_beam_roi(data, roi, *, binning=(1, 1), roi_is_binned=False, ncore=None):
@@ -1036,6 +1241,8 @@ __all__ = [
     "print_angle_summary",
     "print_tiff_metadata_summary",
     "filter_tomography_gammas",
+    "filter_tomography_outliers",
+    "combine_tomography_references",
     "align_whitefield_from_points",
     "normalize_white_dark",
     "normalize_beam_roi",

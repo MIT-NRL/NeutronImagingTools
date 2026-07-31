@@ -1,14 +1,17 @@
 # NeutronImagingTools
 
-Python utilities for neutron imaging workflows, including radiography import, normalization, plotting, gamma/zinger filtering, alignment, dark-field processing, and future reconstruction tools.
+NeutronImagingTools is a Python package for neutron radiography and tomography workflows. It provides reusable tools for importing detector images, combining repeated measurements, removing detector artifacts, white- and dark-field normalization, image alignment, plotting, preprocessing, and reconstruction support.
 
-## Package layout
+The project is organized as small public modules so individual tools can be used independently or composed into complete radiography and tomography pipelines. Optional integrations provide accelerated filtering and reconstruction features when their external packages are available.
+
+## Package structure
 
 ```text
 src/neutron_imaging_tools/
 ├── normalization.py    # transmission, ROI, dose, and background normalization
 ├── plotting.py         # image/profile plotting helpers
 ├── filtering.py        # gamma/zinger and spot-cleaning tools
+├── merging.py          # repeated-image temporal combination methods
 ├── io.py               # TIFF loading/saving and tag helpers
 ├── radiography.py      # grouped radiography import and processing
 ├── reconstruction.py   # reconstruction-oriented helpers and future tools
@@ -18,23 +21,54 @@ src/neutron_imaging_tools/
 └── _legacy.py          # compatibility imports for older notebooks/scripts
 ```
 
-The public modules now contain the working implementations directly. `_legacy.py` remains as a small compatibility shim for older notebooks or scripts that imported from the pre-split module.
+`_legacy.py` is retained as a compatibility shim for notebooks and scripts that imported from the original single-module implementation.
 
-## Example imports
+## Examples
 
 ```python
-from neutron_imaging_tools.normalization import normalize, minus_log
-from neutron_imaging_tools.filtering import remove_gammas
-from neutron_imaging_tools.radiography import import_radiography_tiff_groups
-from neutron_imaging_tools.plotting import plot_image_comparison_row
+import neutron_imaging_tools as nit
+
+# Combine repeated images.
+combined = nit.merging.combine_images(
+    image_stack,
+    method="mad_adaptive",
+)
+
+# Selectively replace bright and dark detector outliers.
+filtered = nit.filtering.remove_outliers(
+    combined,
+    size=5,
+    dif="auto",
+)
+
+# Process grouped radiographs with matching sample, white, and dark methods.
+processed = nit.radiography.process_radiography_groups(
+    grouped_data,
+    white=white_stack,
+    dark=dark_stack,
+    return_transmission=True,
+)
 ```
 
-## Development install
+## Installation
 
-From this directory:
+Install the latest release directly from GitHub:
+
+```bash
+python -m pip install git+https://github.com/MIT-NRL/NeutronImagingTools.git
+```
+
+Update an existing installation to the latest GitHub version:
+
+```bash
+python -m pip install --upgrade git+https://github.com/MIT-NRL/NeutronImagingTools.git
+```
+
+For development, clone the repository and install it in editable mode from the
+repository root:
 
 ```bash
 python -m pip install -e .
 ```
 
-TomoPy is required when calling `remove_gammas`. Install TomoPy in the scientific Python/conda environment you use for reconstruction and imaging workflows.
+Core dependencies are declared in `pyproject.toml`. OpenCV and TomoPy are optional integrations for accelerated filtering and reconstruction-specific operations.

@@ -12,6 +12,7 @@ from tqdm import tqdm
 from .alignment import shift_image
 from .filtering import remove_gammas
 from .io import _extract_first_float, _infer_tag_key_map, get_tiff_tags
+from .merging import combine_images
 from .normalization import minus_log, normalize, normalize_auto_background, normalize_dose, normalize_roi
 from .utils import bin_2d_array, bin_2d_array_fast
 
@@ -451,7 +452,11 @@ def _extract_group_images(image_data, label="image_data"):
         raise ValueError(f"{label} must be a 2D image, 3D stack, or group dict")
     return image_array
 
-def _combine_radiography_stack(image_data, combine="median"):
+def _combine_radiography_stack(
+    image_data,
+    combine="mad_adaptive",
+    combine_kwargs=None,
+):
     """
     Combine a 3D image stack into a single 2D image.
     """
@@ -459,26 +464,17 @@ def _combine_radiography_stack(image_data, combine="median"):
     if image_array.ndim == 2:
         return image_array
 
-    if callable(combine):
-        combined = combine(image_array, axis=0)
-    elif combine == "median":
-        combined = np.median(image_array, axis=0)
-    elif combine == "mean":
-        combined = np.mean(image_array, axis=0)
-    elif combine == "sum":
-        combined = np.sum(image_array, axis=0)
-    elif combine == "first":
-        combined = image_array[0]
-    elif combine == "last":
-        combined = image_array[-1]
-    else:
-        raise ValueError("combine must be 'median', 'mean', 'sum', 'first', 'last', or a callable")
+    combine_kwargs = {} if combine_kwargs is None else dict(combine_kwargs)
+    return combine_images(
+        image_array,
+        method=combine,
+        axis=0,
+        **combine_kwargs,
+    )
 
-    return np.asarray(combined)
-
-def _apply_gamma_filter(image, size=7, ncore=None, gamma_kwargs=None):
+def _apply_gamma_filter(image, size=5, ncore=None, gamma_kwargs=None):
     """
-    Apply TomoPy-backed gamma/zinger filtering.
+    Apply selective gamma/zinger filtering.
     """
     gamma_kwargs = {} if gamma_kwargs is None else dict(gamma_kwargs)
     if "size" not in gamma_kwargs:
@@ -491,10 +487,11 @@ def _prepare_radiography_reference(
     reference,
     *,
     reference_name="reference",
-    combine="median",
-    gamma_filter=False,
+    combine="mad_adaptive",
+    combine_kwargs=None,
+    gamma_filter=True,
     gamma_stage="after_combine",
-    gamma_size=7,
+    gamma_size=5,
     gamma_ncore=None,
     gamma_kwargs=None,
     shift=None,
@@ -517,7 +514,11 @@ def _prepare_radiography_reference(
             gamma_kwargs=gamma_kwargs,
         )
 
-    reference_image = _combine_radiography_stack(reference_data, combine=combine)
+    reference_image = _combine_radiography_stack(
+        reference_data,
+        combine=combine,
+        combine_kwargs=combine_kwargs,
+    )
 
     if gamma_filter and gamma_stage == "after_combine":
         reference_image = _apply_gamma_filter(
@@ -536,18 +537,21 @@ def _prepare_radiography_reference(
 def process_radiography_groups(
     grouped_data,
     *,
-    combine="median",
-    gamma_filter=False,
+    combine="mad_adaptive",
+    combine_kwargs=None,
+    gamma_filter=True,
     gamma_stage="after_combine",
-    gamma_size=7,
+    gamma_size=5,
     gamma_ncore=None,
     gamma_kwargs=None,
     white=None,
     dark=None,
-    white_combine="median",
-    dark_combine="median",
-    filter_white=False,
-    filter_dark=False,
+    white_combine=None,
+    dark_combine=None,
+    white_combine_kwargs=None,
+    dark_combine_kwargs=None,
+    filter_white=None,
+    filter_dark=None,
     white_gamma_stage="after_combine",
     dark_gamma_stage="after_combine",
     white_gamma_kwargs=None,
@@ -573,14 +577,19 @@ def process_radiography_groups(
     ----------
     grouped_data : dict
         Output of ``import_radiography_tiff_groups`` or a similarly structured dict.
-    combine : {"median", "mean", "sum", "first", "last"} or callable, default "median"
-        Combination method used for each exposure stack.
-    gamma_filter : bool, default False
-        If True, apply gamma/zinger filtering to the sample images.
+    combine : {"mad_adaptive", "mad", "median", "mean"} or callable, default "mad_adaptive"
+        Temporal combination method used for each exposure stack. The robust
+        methods reject transient artifacts without spatially averaging output
+        pixels. ``mad_adaptive`` also protects temporally unstable edges.
+    combine_kwargs : dict or None, optional
+        Options forwarded to the sample-stack combination method.
+    gamma_filter : bool, default True
+        If True, selectively replace sample outliers. The default automatic
+        threshold is eight robust noise standard deviations.
     gamma_stage : {"before_combine", "after_combine"}, default "after_combine"
         Whether gamma filtering is applied to each exposure before combining or
         to the combined image afterward.
-    gamma_size : int, default 7
+    gamma_size : int, default 5
         Median window size used by gamma removal.
     gamma_ncore : int or None, optional
         Number of cores forwarded to gamma filtering when supported.
@@ -589,10 +598,15 @@ def process_radiography_groups(
     white, dark : np.ndarray, list, or dict, optional
         White and dark references as a single 2D image, 3D stack, or importer group dict.
         If both are omitted, normalization is skipped.
-    white_combine, dark_combine : str or callable, default "median"
-        Combination method for white and dark stacks.
-    filter_white, filter_dark : bool, default False
-        If True, gamma-filter white/dark references.
+    white_combine, dark_combine : str or callable or None, default None
+        Combination methods for white and dark stacks. ``None`` inherits
+        ``combine``, ensuring sample, white, and dark use matched processing.
+    white_combine_kwargs, dark_combine_kwargs : dict or None, optional
+        Reference-specific combination options. ``None`` inherits
+        ``combine_kwargs``.
+    filter_white, filter_dark : bool or None, default None
+        Filter white/dark references after merging. ``None`` inherits
+        ``gamma_filter`` so the full raw-field pipeline remains matched.
     white_gamma_stage, dark_gamma_stage : {"before_combine", "after_combine"}
         Gamma-filter stage for white and dark references.
     white_gamma_kwargs, dark_gamma_kwargs : dict or None, optional
@@ -644,10 +658,26 @@ def process_radiography_groups(
         or auto_background
     )
 
+    white_combine = combine if white_combine is None else white_combine
+    dark_combine = combine if dark_combine is None else dark_combine
+    filter_white = gamma_filter if filter_white is None else filter_white
+    filter_dark = gamma_filter if filter_dark is None else filter_dark
+    white_combine_kwargs = (
+        combine_kwargs
+        if white_combine_kwargs is None
+        else white_combine_kwargs
+    )
+    dark_combine_kwargs = (
+        combine_kwargs
+        if dark_combine_kwargs is None
+        else dark_combine_kwargs
+    )
+
     white_image = _prepare_radiography_reference(
         white,
         reference_name="white",
         combine=white_combine,
+        combine_kwargs=white_combine_kwargs,
         gamma_filter=filter_white,
         gamma_stage=white_gamma_stage,
         gamma_size=gamma_size,
@@ -659,6 +689,7 @@ def process_radiography_groups(
         dark,
         reference_name="dark",
         combine=dark_combine,
+        combine_kwargs=dark_combine_kwargs,
         gamma_filter=filter_dark,
         gamma_stage=dark_gamma_stage,
         gamma_size=gamma_size,
@@ -702,7 +733,11 @@ def process_radiography_groups(
                 gamma_kwargs=gamma_kwargs,
             )
 
-        combined_image = _combine_radiography_stack(image_stack, combine=combine)
+        combined_image = _combine_radiography_stack(
+            image_stack,
+            combine=combine,
+            combine_kwargs=combine_kwargs,
+        )
         combined_image = np.asarray(combined_image, dtype=np.float32)
 
         if gamma_filter and gamma_stage == "after_combine":
@@ -726,9 +761,13 @@ def process_radiography_groups(
             "n_images": group.get("n_images", n_input_images),
             "processing": {
                 "combine": combine if not callable(combine) else getattr(combine, "__name__", "callable"),
+                "white_combine": white_combine if not callable(white_combine) else getattr(white_combine, "__name__", "callable"),
+                "dark_combine": dark_combine if not callable(dark_combine) else getattr(dark_combine, "__name__", "callable"),
                 "gamma_filter": gamma_filter,
                 "gamma_stage": gamma_stage,
                 "gamma_size": gamma_size,
+                "filter_white": filter_white,
+                "filter_dark": filter_dark,
                 "normalized": bool(need_transmission),
             },
         }
