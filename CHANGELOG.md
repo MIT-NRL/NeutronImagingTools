@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 - 2026-08-05
+
+- Added callable LEAP regularization-filter factories so iterative filters are
+  constructed against the active cropped model during chunk reconstruction.
+- Added validation for filters bound to incompatible LEAP models and a clear
+  error when filters are supplied to SIRT, which does not accept them.
+- Added reconstruction tests covering RWLS, MLTR, ASDPOCS, FBP, SIRT, and
+  padded chunk model binding.
+- Isolated pytest from unrelated environment plugins and made the optional
+  OpenCV comparison skip cleanly when that backend is unavailable.
+
 ## 0.2.0 - 2026-07-31
 
 - Added `mad` and `mad_adaptive` repeated-image merging with matched sample,

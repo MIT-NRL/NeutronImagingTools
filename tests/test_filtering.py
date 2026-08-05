@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from neutron_imaging_tools.filtering import (
     estimate_outlier_threshold,
@@ -58,6 +59,8 @@ def test_stack_filter_does_not_mix_projection_angles():
 
 
 def test_opencv_and_scipy_match_for_interior_sparse_outliers():
+    pytest.importorskip("cv2", reason="OpenCV is an optional filtering backend")
+
     rng = np.random.default_rng(11)
     image = rng.normal(1000.0, 2.0, (101, 103)).astype(np.float32)
     image[30, 40] += 500.0

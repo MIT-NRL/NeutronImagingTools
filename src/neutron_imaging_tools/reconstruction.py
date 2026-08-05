@@ -1002,6 +1002,32 @@ def compute_chunk_layout(total_slices, *, target_chunks=None, chunk_size=None):
     return chunk_size, num_chunks
 
 
+def _resolve_leap_filters(filters, model):
+    """Resolve and validate LEAP filters for the model used by an iteration."""
+    if filters is None:
+        return None
+
+    resolved = filters(model) if callable(filters) else filters
+    if resolved is None:
+        return None
+    if not hasattr(resolved, "count") or not hasattr(resolved, "beta"):
+        raise TypeError(
+            "filters must be a LEAP filterSequence, None, or a callable "
+            "that accepts the active LEAP model and returns a filterSequence"
+        )
+
+    for regularizer in getattr(resolved, "filters", ()):
+        bound_model = getattr(regularizer, "leapct", None)
+        if bound_model is not None and bound_model is not model:
+            raise ValueError(
+                "A LEAP regularization filter is bound to a different model. "
+                "For chunk reconstruction, pass a factory such as "
+                "filters=lambda chunk_model: make_filters(chunk_model)."
+            )
+
+    return resolved
+
+
 def run_leap_iterative_method(
     model,
     proj_chunk,
@@ -1016,17 +1042,44 @@ def run_leap_iterative_method(
     mask=None,
     **kwargs,
 ):
-    """Run a supported LEAP iterative method on an initialized reconstruction chunk."""
+    """Run a supported LEAP iterative method on an initialized reconstruction.
+
+    ``filters`` may be a LEAP ``filterSequence`` or a callable that accepts
+    ``model`` and returns one. The callable form ensures that regularizers are
+    bound to the cropped model created for chunk reconstruction.
+    """
     method = method.upper()
     if method in ("NONE", "FBP"):
         return recon_chunk
     if method == "RWLS":
-        return model.RWLS(proj_chunk, recon_chunk, int(num_iter), filters, preconditioner=preconditioner, **kwargs)
+        filters = _resolve_leap_filters(filters, model)
+        return model.RWLS(
+            proj_chunk,
+            recon_chunk,
+            int(num_iter),
+            filters,
+            preconditioner=preconditioner,
+            **kwargs,
+        )
     if method == "SIRT":
+        if filters is not None:
+            raise ValueError(
+                "SIRT does not accept regularization filters; use ASDPOCS "
+                "for filtered SART/SIRT-style reconstruction"
+            )
         return model.SIRT(proj_chunk, f=recon_chunk, numIter=int(num_iter), mask=mask, **kwargs)
     if method == "MLTR":
-        return model.MLTR(proj_chunk, recon_chunk, int(num_iter), numSubsets=int(num_subsets), filters=filters, **kwargs)
+        filters = _resolve_leap_filters(filters, model)
+        return model.MLTR(
+            proj_chunk,
+            recon_chunk,
+            int(num_iter),
+            numSubsets=int(num_subsets),
+            filters=filters,
+            **kwargs,
+        )
     if method == "ASDPOCS":
+        filters = _resolve_leap_filters(filters, model)
         return model.ASDPOCS(
             proj_chunk,
             f=recon_chunk,
@@ -1053,7 +1106,12 @@ def reconstruct_leap_chunk(
     keep_fbp=False,
     **iterative_kwargs,
 ):
-    """Reconstruct one padded z chunk with LEAP FBP and optional iterative refinement."""
+    """Reconstruct one padded z chunk with FBP and optional refinement.
+
+    ``filters`` may be an existing LEAP ``filterSequence`` or, preferably for
+    chunked reconstruction, a callable ``filters(chunk_model)`` that constructs
+    and returns a sequence bound to the internal cropped LEAP model.
+    """
     try:
         import leapctype as leap
     except ImportError as exc:
