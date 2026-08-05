@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 import imageio.v2 as imageio
 import numpy as np
+import tifffile
 from tqdm import tqdm
 
 from .alignment import FlatShiftMinSmoothedFromCoordinates, shift_image
@@ -69,6 +73,28 @@ class ReconChunkResult:
     row_range: Any
     model: Any
     fbp_recon: np.ndarray | None = None
+
+
+@dataclass
+class LeapVolumeResult:
+    """Summary returned by :func:`reconstruct_leap_volume`.
+
+    ``volume`` is populated only when TIFF export is disabled. Disk-backed
+    reconstructions return their output and manifest paths instead of holding
+    the complete volume in memory.
+    """
+
+    output_dir: Path | None
+    manifest_path: Path | None
+    output_shape: tuple[int, int, int]
+    slice_start: int
+    slice_stop: int
+    total_chunks: int
+    completed_chunks: int
+    skipped_chunks: int
+    elapsed_seconds: float
+    complete: bool
+    volume: np.ndarray | None = None
 
 
 def load_reconstruction_config(path):
@@ -1201,6 +1227,539 @@ def save_reconstruction_chunk(
     return recon_to_save
 
 
+_LEAP_VOLUME_MANIFEST_SCHEMA = 1
+
+
+def _utc_timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _manifest_value(value):
+    """Convert common reconstruction settings to stable JSON values."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): _manifest_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_manifest_value(item) for item in value]
+    if isinstance(value, np.ndarray):
+        contiguous = np.ascontiguousarray(value)
+        return {
+            "shape": list(contiguous.shape),
+            "dtype": str(contiguous.dtype),
+            "sha256": hashlib.sha256(contiguous.view(np.uint8)).hexdigest(),
+        }
+    return repr(value)
+
+
+def _leap_model_manifest(model):
+    """Collect stable scalar LEAP geometry values when the API exposes them."""
+    getters = (
+        "get_geometry",
+        "get_numAngles",
+        "get_numRows",
+        "get_numCols",
+        "get_pixelHeight",
+        "get_pixelWidth",
+        "get_centerRow",
+        "get_centerCol",
+        "get_numX",
+        "get_numY",
+        "get_numZ",
+        "get_voxelWidth",
+        "get_voxelHeight",
+        "get_offsetX",
+        "get_offsetY",
+        "get_offsetZ",
+        "get_tiltAngle",
+        "get_numTVneighbors",
+    )
+    signature = {}
+    for getter_name in getters:
+        getter = getattr(model, getter_name, None)
+        if getter is None:
+            continue
+        try:
+            signature[getter_name[4:]] = _manifest_value(getter())
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            # LEAP geometry variants do not necessarily implement every getter.
+            continue
+
+    z_samples = np.asarray(model.z_samples())
+    signature["z_samples"] = {
+        "count": int(z_samples.size),
+        "first": float(z_samples[0]) if z_samples.size else None,
+        "last": float(z_samples[-1]) if z_samples.size else None,
+    }
+    return signature
+
+
+def _leap_filter_manifest(filters, model):
+    """Describe a LEAP filter sequence without serializing its bound model."""
+    if filters is None:
+        return None
+
+    resolved = filters(model) if callable(filters) else filters
+    if resolved is None:
+        return None
+
+    description = {
+        "factory": (
+            f"{getattr(filters, '__module__', '')}."
+            f"{getattr(filters, '__qualname__', getattr(filters, '__name__', 'callable'))}"
+            if callable(filters)
+            else None
+        ),
+        "sequence_class": type(resolved).__name__,
+        "beta": _manifest_value(getattr(resolved, "beta", None)),
+        "filters": [],
+    }
+    parameter_names = (
+        "delta",
+        "p",
+        "weight",
+        "FWHM",
+        "threshold",
+        "windowSize",
+        "spatialFWHM",
+        "intensityFWHM",
+        "scale",
+        "r",
+        "epsilon",
+    )
+    for regularizer in getattr(resolved, "filters", ()):
+        parameters = {
+            name: _manifest_value(getattr(regularizer, name))
+            for name in parameter_names
+            if hasattr(regularizer, name)
+        }
+        prior = getattr(regularizer, "f_0", None)
+        if prior is not None:
+            parameters["f_0"] = _manifest_value(np.asarray(prior))
+        description["filters"].append(
+            {"class": type(regularizer).__name__, "parameters": parameters}
+        )
+    return description
+
+
+def _normalize_volume_slice(value, size, *, name):
+    if isinstance(value, slice):
+        selected = value
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        selected = slice(value[0], value[1])
+    else:
+        raise TypeError(f"{name} must be a slice or a (start, stop) pair")
+
+    start, stop, step = selected.indices(int(size))
+    if step != 1:
+        raise ValueError(f"{name} must have a step of 1")
+    if start >= stop:
+        raise ValueError(f"{name} selects no values")
+    return start, stop
+
+
+def _atomic_json_write(data, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f".{path.name}.tmp")
+    with temporary_path.open("w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    temporary_path.replace(path)
+
+
+def _atomic_tiff_write(image, path):
+    path = Path(path)
+    temporary_path = path.with_name(f".{path.stem}.tmp{path.suffix}")
+    if temporary_path.exists():
+        temporary_path.unlink()
+    tifffile.imwrite(temporary_path, np.asarray(image, dtype=np.float32))
+    temporary_path.replace(path)
+
+
+def _valid_tiff_slice(path, expected_shape):
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        return False
+    try:
+        with tifffile.TiffFile(path) as tif:
+            series = tif.series[0]
+            return (
+                tuple(series.shape) == tuple(expected_shape)
+                and np.dtype(series.dtype) == np.dtype(np.float32)
+            )
+    except (IndexError, OSError, TypeError, ValueError, tifffile.TiffFileError):
+        return False
+
+
+def reconstruct_leap_volume(
+    model,
+    projections,
+    *,
+    output_dir=None,
+    base_filename="recon",
+    z_range=None,
+    xy_crop=None,
+    chunk_size=50,
+    pad_each=10,
+    iterative_method=None,
+    num_iter=0,
+    filters=None,
+    preconditioner="SQS",
+    export_tiff=True,
+    resume=True,
+    overwrite=False,
+    manifest_path=None,
+    manifest_metadata=None,
+    progress=True,
+    **iterative_kwargs,
+):
+    """Reconstruct a complete LEAP volume in restartable padded chunks.
+
+    TIFF export is enabled by default so the complete volume never needs to be
+    resident in memory. A JSON manifest is updated atomically after every
+    chunk. On a resumed run, validated completed chunks are skipped and a
+    chunk interrupted during reconstruction or saving is repeated in full.
+
+    Parameters
+    ----------
+    model : leapctype.tomographicModels
+        Configured full-volume LEAP model.
+    projections : numpy.ndarray or torch.Tensor
+        Projection data accepted by LEAP.
+    output_dir : path-like, optional
+        TIFF destination. Required when ``export_tiff=True``.
+    base_filename : str
+        Prefix for numbered TIFFs and the default manifest filename.
+    z_range : tuple[int, int] or slice, optional
+        Half-open global reconstruction slice range. Defaults to every slice.
+    xy_crop : tuple[slice, slice] or tuple[pair, pair], optional
+        Half-open ``(y, x)`` crop applied after reconstruction. Defaults to the
+        complete reconstructed plane.
+    chunk_size, pad_each : int
+        Retained z slices per chunk and extra reconstructed slices per side.
+    iterative_method, num_iter, filters, preconditioner
+        Passed to :func:`reconstruct_leap_chunk`. A callable filter factory is
+        recommended because every chunk owns a cropped LEAP model.
+    export_tiff : bool
+        Save float32 TIFF slices when true (default). When false, return the
+        complete cropped volume in ``LeapVolumeResult.volume``; resume is not
+        available for an in-memory result.
+    resume : bool
+        Resume a compatible manifest and skip its validated completed chunks.
+    overwrite : bool
+        Start a new run even if a manifest or expected TIFFs already exists.
+        Mutually exclusive with ``resume=True``.
+    manifest_path : path-like, optional
+        Override ``<output_dir>/<base_filename>_progress.json``.
+    manifest_metadata : mapping, optional
+        Additional stable provenance included in compatibility checks, such
+        as input filenames or preprocessing settings.
+    progress : bool
+        Display a chunk-level tqdm progress bar.
+
+    Returns
+    -------
+    LeapVolumeResult
+        Run summary and, only for ``export_tiff=False``, the reconstructed
+        volume.
+    """
+    if resume and overwrite:
+        raise ValueError("resume=True and overwrite=True are mutually exclusive")
+
+    projections_shape = tuple(int(value) for value in projections.shape)
+    total_slices = int(np.asarray(model.z_samples()).size)
+    if total_slices < 1:
+        raise ValueError("The LEAP model has no reconstruction slices")
+
+    chunk_size = int(chunk_size)
+    pad_each = int(pad_each)
+    num_iter = int(num_iter)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1")
+    if pad_each < 0:
+        raise ValueError("pad_each must be >= 0")
+    if num_iter < 0:
+        raise ValueError("num_iter must be >= 0")
+
+    if z_range is None:
+        slice_start, slice_stop = 0, total_slices
+    else:
+        slice_start, slice_stop = _normalize_volume_slice(
+            z_range, total_slices, name="z_range"
+        )
+
+    size_y = int(model.get_numY())
+    size_x = int(model.get_numX())
+    if xy_crop is None:
+        y_start, y_stop = 0, size_y
+        x_start, x_stop = 0, size_x
+    else:
+        if not isinstance(xy_crop, (tuple, list)) or len(xy_crop) != 2:
+            raise TypeError("xy_crop must contain exactly (y, x) slices")
+        y_start, y_stop = _normalize_volume_slice(
+            xy_crop[0], size_y, name="xy_crop[0]"
+        )
+        x_start, x_stop = _normalize_volume_slice(
+            xy_crop[1], size_x, name="xy_crop[1]"
+        )
+
+    output_shape = (
+        slice_stop - slice_start,
+        y_stop - y_start,
+        x_stop - x_start,
+    )
+    first_chunk_index = slice_start // chunk_size
+    last_chunk_index = (slice_stop - 1) // chunk_size
+    chunk_records = []
+    for chunk_index in range(first_chunk_index, last_chunk_index + 1):
+        core_start = chunk_index * chunk_size
+        core_stop = min(total_slices, core_start + chunk_size)
+        keep_start = max(slice_start, core_start)
+        keep_stop = min(slice_stop, core_stop)
+        chunk_records.append(
+            {
+                "index": chunk_index,
+                "core_start": core_start,
+                "core_stop": core_stop,
+                "keep_start": keep_start,
+                "keep_stop": keep_stop,
+                "status": "pending",
+                "elapsed_seconds": None,
+                "error": None,
+                "files": [
+                    f"{base_filename}_{index:04d}.tif"
+                    for index in range(keep_start, keep_stop)
+                ],
+            }
+        )
+
+    filter_manifest = _leap_filter_manifest(filters, model)
+    configuration = {
+        "base_filename": str(base_filename),
+        "projection_shape": list(projections_shape),
+        "projection_dtype": str(getattr(projections, "dtype", "unknown")),
+        "model": _leap_model_manifest(model),
+        "z_range": [slice_start, slice_stop],
+        "xy_crop": {"y": [y_start, y_stop], "x": [x_start, x_stop]},
+        "output_shape": list(output_shape),
+        "output_dtype": "float32",
+        "chunk_size": chunk_size,
+        "pad_each": pad_each,
+        "iterative_method": (
+            None if iterative_method is None else str(iterative_method).upper()
+        ),
+        "num_iter": num_iter,
+        "preconditioner": preconditioner,
+        "filters": filter_manifest,
+        "iterative_kwargs": _manifest_value(iterative_kwargs),
+        "metadata": _manifest_value(manifest_metadata or {}),
+    }
+    configuration_json = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
+    configuration_hash = hashlib.sha256(configuration_json.encode("utf-8")).hexdigest()
+
+    start_time = time.perf_counter()
+    volume = None
+    output_path = None
+    progress_path = None
+    manifest = None
+    skipped_chunks = 0
+
+    if export_tiff:
+        if output_dir is None:
+            raise ValueError("output_dir is required when export_tiff=True")
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+        progress_path = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else output_path / f"{base_filename}_progress.json"
+        )
+
+        expected_paths = [
+            output_path / filename
+            for record in chunk_records
+            for filename in record["files"]
+        ]
+        if progress_path.exists() and not overwrite:
+            if not resume:
+                raise FileExistsError(
+                    f"Manifest already exists: {progress_path}. "
+                    "Use resume=True or overwrite=True."
+                )
+            with progress_path.open("r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            if manifest.get("schema_version") != _LEAP_VOLUME_MANIFEST_SCHEMA:
+                raise ValueError("Unsupported reconstruction manifest schema")
+            if manifest.get("configuration_hash") != configuration_hash:
+                raise ValueError(
+                    "Existing reconstruction manifest does not match the current "
+                    "geometry, crop, chunk, iterative, or filter settings"
+                )
+            if len(manifest.get("chunks", ())) != len(chunk_records):
+                raise ValueError("Existing reconstruction manifest has an invalid chunk plan")
+            chunk_records = manifest["chunks"]
+        else:
+            existing_outputs = [path for path in expected_paths if path.exists()]
+            if existing_outputs and not overwrite:
+                raise FileExistsError(
+                    "Expected reconstruction TIFFs already exist without a compatible "
+                    "manifest. Use overwrite=True or choose another output directory."
+                )
+            now = _utc_timestamp()
+            manifest = {
+                "schema_version": _LEAP_VOLUME_MANIFEST_SCHEMA,
+                "status": "running",
+                "configuration_hash": configuration_hash,
+                "configuration": configuration,
+                "created_at": now,
+                "updated_at": now,
+                "completed_at": None,
+                "elapsed_seconds": 0.0,
+                "chunks": chunk_records,
+            }
+            _atomic_json_write(manifest, progress_path)
+
+        expected_slice_shape = (output_shape[1], output_shape[2])
+        manifest["status"] = "running"
+        manifest["completed_at"] = None
+        for record in chunk_records:
+            files_are_valid = all(
+                _valid_tiff_slice(output_path / filename, expected_slice_shape)
+                for filename in record["files"]
+            )
+            if record.get("status") == "complete" and files_are_valid:
+                skipped_chunks += 1
+            else:
+                record["status"] = "pending"
+                record["elapsed_seconds"] = None
+                record["error"] = None
+        manifest["updated_at"] = _utc_timestamp()
+        _atomic_json_write(manifest, progress_path)
+    else:
+        volume = np.empty(output_shape, dtype=np.float32)
+
+    pending_records = [
+        record for record in chunk_records if record.get("status") != "complete"
+    ]
+    iterator = tqdm(
+        pending_records,
+        total=len(chunk_records),
+        initial=skipped_chunks,
+        desc="Reconstructing LEAP volume",
+        unit="chunk",
+        disable=not progress,
+    )
+
+    for record in iterator:
+        chunk_started = time.perf_counter()
+        if manifest is not None:
+            record["status"] = "running"
+            record["error"] = None
+            manifest["updated_at"] = _utc_timestamp()
+            _atomic_json_write(manifest, progress_path)
+
+        try:
+            chunk_result = reconstruct_leap_chunk(
+                model,
+                projections,
+                slice_start=record["core_start"],
+                chunk_size=chunk_size,
+                pad_each=pad_each,
+                iterative_method=iterative_method,
+                num_iter=num_iter,
+                filters=filters,
+                preconditioner=preconditioner,
+                keep_fbp=False,
+                **iterative_kwargs,
+            )
+            local_start = record["keep_start"] - chunk_result.slice_start
+            local_stop = record["keep_stop"] - chunk_result.slice_start
+            cropped_chunk = np.asarray(
+                chunk_result.recon_core[
+                    local_start:local_stop,
+                    y_start:y_stop,
+                    x_start:x_stop,
+                ],
+                dtype=np.float32,
+            )
+
+            expected_chunk_shape = (
+                record["keep_stop"] - record["keep_start"],
+                output_shape[1],
+                output_shape[2],
+            )
+            if tuple(cropped_chunk.shape) != expected_chunk_shape:
+                raise RuntimeError(
+                    f"Chunk {record['index']} produced shape {cropped_chunk.shape}; "
+                    f"expected {expected_chunk_shape}"
+                )
+
+            if export_tiff:
+                for local_index, filename in enumerate(record["files"]):
+                    _atomic_tiff_write(cropped_chunk[local_index], output_path / filename)
+                if not all(
+                    _valid_tiff_slice(output_path / filename, expected_chunk_shape[1:])
+                    for filename in record["files"]
+                ):
+                    raise OSError(f"TIFF validation failed for chunk {record['index']}")
+            else:
+                destination_start = record["keep_start"] - slice_start
+                destination_stop = record["keep_stop"] - slice_start
+                volume[destination_start:destination_stop] = cropped_chunk
+
+            record["status"] = "complete"
+            record["elapsed_seconds"] = time.perf_counter() - chunk_started
+            record["error"] = None
+            if manifest is not None:
+                manifest["elapsed_seconds"] = float(
+                    manifest.get("elapsed_seconds", 0.0)
+                ) + record["elapsed_seconds"]
+                manifest["updated_at"] = _utc_timestamp()
+                _atomic_json_write(manifest, progress_path)
+        except BaseException as exc:
+            record["status"] = "failed"
+            record["elapsed_seconds"] = time.perf_counter() - chunk_started
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            if manifest is not None:
+                manifest["status"] = "interrupted"
+                manifest["updated_at"] = _utc_timestamp()
+                _atomic_json_write(manifest, progress_path)
+            raise
+
+    elapsed_seconds = time.perf_counter() - start_time
+    completed_chunks = sum(
+        record.get("status") == "complete" for record in chunk_records
+    )
+    complete = completed_chunks == len(chunk_records)
+    if manifest is not None:
+        manifest["status"] = "complete" if complete else "interrupted"
+        manifest["updated_at"] = _utc_timestamp()
+        manifest["completed_at"] = _utc_timestamp() if complete else None
+        _atomic_json_write(manifest, progress_path)
+
+    return LeapVolumeResult(
+        output_dir=output_path,
+        manifest_path=progress_path,
+        output_shape=output_shape,
+        slice_start=slice_start,
+        slice_stop=slice_stop,
+        total_chunks=len(chunk_records),
+        completed_chunks=completed_chunks,
+        skipped_chunks=skipped_chunks,
+        elapsed_seconds=elapsed_seconds,
+        complete=complete,
+        volume=volume,
+    )
+
+
 def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_pattern="*.tif", base_filename="binned"):
     """
     Bin a stack of reconstructed TIFF images in 3D (z, y, x).
@@ -1283,6 +1842,7 @@ __all__ = [
     "TomographyData",
     "LeapGeometryInfo",
     "ReconChunkResult",
+    "LeapVolumeResult",
     "load_reconstruction_config",
     "save_reconstruction_config",
     "merge_config",
@@ -1317,6 +1877,7 @@ __all__ = [
     "compute_chunk_layout",
     "run_leap_iterative_method",
     "reconstruct_leap_chunk",
+    "reconstruct_leap_volume",
     "crop_reconstruction_volume",
     "save_reconstruction_chunk",
     "bin_reconstruction_volume_3d",

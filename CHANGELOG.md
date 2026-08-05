@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 - 2026-08-05
+
+- Added `reconstruct_leap_volume` for complete crop-aware LEAP reconstruction
+  using padded chunks, with float32 TIFF export enabled by default and optional
+  in-memory output.
+- Added an atomic JSON progress manifest, validated chunk resume, configuration
+  compatibility checks, and safe recovery from interrupted or corrupt output.
+- Added chunk-level progress reporting and focused tests for fresh, resumed,
+  interrupted, corrupt-output, incompatible-config, and in-memory runs.
+
 ## 0.2.1 - 2026-08-05
 
 - Added callable LEAP regularization-filter factories so iterative filters are

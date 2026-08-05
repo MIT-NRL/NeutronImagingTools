@@ -1,0 +1,247 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import tifffile
+
+from neutron_imaging_tools import reconstruction
+
+
+class FakeLeapModel:
+    def __init__(self, num_z=7, num_y=4, num_x=5):
+        self._num_z = int(num_z)
+        self._num_y = int(num_y)
+        self._num_x = int(num_x)
+        self._offset_z = 0.0
+
+    def z_samples(self):
+        return np.arange(self._num_z, dtype=np.float32)
+
+    def get_numX(self):
+        return self._num_x
+
+    def get_numY(self):
+        return self._num_y
+
+    def get_numZ(self):
+        return self._num_z
+
+    def get_numTVneighbors(self):
+        return 26
+
+    def copy_parameters(self, other):
+        self._num_z = other._num_z
+        self._num_y = other._num_y
+        self._num_x = other._num_x
+        self._offset_z = other._offset_z
+
+    def set_numZ(self, num_z):
+        self._num_z = int(num_z)
+
+    def get_offsetZ(self):
+        return self._offset_z
+
+    def set_offsetZ(self, offset_z):
+        self._offset_z = float(offset_z)
+
+    def get_z0(self):
+        return 0.0
+
+    def rowRangeNeededForBackprojection(self):
+        return (0, 1)
+
+    def cropProjections(self, row_range, col_range, projections):
+        return projections.copy()
+
+    def allocate_volume(self):
+        return np.zeros(
+            (self._num_z, self._num_y, self._num_x), dtype=np.float32
+        )
+
+    def FBP(self, projections, reconstruction):
+        values = self._offset_z + np.arange(self._num_z, dtype=np.float32)
+        reconstruction[:] = values[:, None, None]
+        return reconstruction
+
+
+class LeapVolumeReconstructionTests(unittest.TestCase):
+    def setUp(self):
+        self.model = FakeLeapModel()
+        self.projections = np.zeros((3, 7, 5), dtype=np.float32)
+        self.fake_leap = SimpleNamespace(tomographicModels=FakeLeapModel)
+
+    def run_export(self, output_dir, **overrides):
+        settings = {
+            "output_dir": output_dir,
+            "base_filename": "volume",
+            "z_range": (1, 6),
+            "xy_crop": (slice(1, 4), slice(1, 5)),
+            "chunk_size": 2,
+            "pad_each": 1,
+            "progress": False,
+        }
+        settings.update(overrides)
+        with patch.dict(sys.modules, {"leapctype": self.fake_leap}):
+            return reconstruction.reconstruct_leap_volume(
+                self.model,
+                self.projections,
+                **settings,
+            )
+
+    def test_exports_cropped_float32_slices_and_complete_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_export(directory)
+
+            self.assertTrue(result.complete)
+            self.assertEqual(result.output_shape, (5, 3, 4))
+            self.assertEqual(result.total_chunks, 3)
+            self.assertEqual(result.completed_chunks, 3)
+            self.assertEqual(result.skipped_chunks, 0)
+            self.assertIsNone(result.volume)
+
+            output_dir = Path(directory)
+            files = sorted(output_dir.glob("volume_[0-9][0-9][0-9][0-9].tif"))
+            self.assertEqual([path.name for path in files], [
+                "volume_0001.tif",
+                "volume_0002.tif",
+                "volume_0003.tif",
+                "volume_0004.tif",
+                "volume_0005.tif",
+            ])
+            for global_index, path in enumerate(files, start=1):
+                image = tifffile.imread(path)
+                self.assertEqual(image.shape, (3, 4))
+                self.assertEqual(image.dtype, np.float32)
+                np.testing.assert_array_equal(image, float(global_index))
+
+            with result.manifest_path.open("r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            self.assertEqual(manifest["status"], "complete")
+            self.assertTrue(all(
+                chunk["status"] == "complete" for chunk in manifest["chunks"]
+            ))
+
+    def test_resume_skips_valid_completed_chunks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_export(directory)
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=AssertionError("completed chunks must be skipped"),
+            ):
+                resumed = self.run_export(directory)
+
+            self.assertTrue(resumed.complete)
+            self.assertEqual(resumed.skipped_chunks, 3)
+            self.assertEqual(resumed.completed_chunks, 3)
+
+    def test_resume_repeats_chunk_with_invalid_tiff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_export(directory)
+            invalid_path = Path(directory) / "volume_0003.tif"
+            invalid_path.write_bytes(b"incomplete")
+
+            original = reconstruction.reconstruct_leap_chunk
+            resumed_calls = 0
+
+            def count_resumed_chunks(*args, **kwargs):
+                nonlocal resumed_calls
+                resumed_calls += 1
+                return original(*args, **kwargs)
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=count_resumed_chunks,
+            ):
+                resumed = self.run_export(directory)
+
+            self.assertTrue(resumed.complete)
+            self.assertEqual(resumed.skipped_chunks, 2)
+            self.assertEqual(resumed_calls, 1)
+            self.assertEqual(tifffile.imread(invalid_path).shape, (3, 4))
+
+    def test_resume_repeats_failed_chunk_and_continues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = reconstruction.reconstruct_leap_chunk
+            first_run_calls = 0
+
+            def interrupt_second_chunk(*args, **kwargs):
+                nonlocal first_run_calls
+                first_run_calls += 1
+                if first_run_calls == 2:
+                    raise KeyboardInterrupt("simulated interruption")
+                return original(*args, **kwargs)
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=interrupt_second_chunk,
+            ), self.assertRaises(KeyboardInterrupt):
+                self.run_export(directory)
+
+            manifest_path = Path(directory) / "volume_progress.json"
+            with manifest_path.open("r", encoding="utf-8") as stream:
+                interrupted = json.load(stream)
+            self.assertEqual(interrupted["status"], "interrupted")
+            self.assertEqual(
+                [chunk["status"] for chunk in interrupted["chunks"]],
+                ["complete", "failed", "pending"],
+            )
+
+            resumed_calls = 0
+
+            def count_resumed_chunks(*args, **kwargs):
+                nonlocal resumed_calls
+                resumed_calls += 1
+                return original(*args, **kwargs)
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=count_resumed_chunks,
+            ):
+                resumed = self.run_export(directory)
+
+            self.assertTrue(resumed.complete)
+            self.assertEqual(resumed.skipped_chunks, 1)
+            self.assertEqual(resumed_calls, 2)
+
+    def test_resume_rejects_changed_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_export(directory)
+
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                self.run_export(directory, pad_each=2)
+
+    def test_export_disabled_returns_cropped_volume(self):
+        with patch.dict(sys.modules, {"leapctype": self.fake_leap}):
+            result = reconstruction.reconstruct_leap_volume(
+                self.model,
+                self.projections,
+                z_range=(1, 6),
+                xy_crop=(slice(1, 4), slice(1, 5)),
+                chunk_size=2,
+                pad_each=1,
+                export_tiff=False,
+                progress=False,
+            )
+
+        self.assertTrue(result.complete)
+        self.assertIsNone(result.output_dir)
+        self.assertIsNone(result.manifest_path)
+        self.assertEqual(result.volume.shape, (5, 3, 4))
+        for local_index, global_index in enumerate(range(1, 6)):
+            np.testing.assert_array_equal(
+                result.volume[local_index], float(global_index)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
