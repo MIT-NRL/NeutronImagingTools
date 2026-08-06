@@ -48,6 +48,14 @@ processed = nit.radiography.process_radiography_groups(
     dark=dark_stack,
     return_transmission=True,
 )
+
+# Prepare tomography data; omit diagnostics_dir to disable PNG diagnostics.
+prepared = nit.reconstruction.prepare_tomography_data(
+    tomography_data,
+    beam_roi=[2000, 0, 2500, 200],
+    stripe_kwargs={"snr": 2, "la_size": 163, "sm_size": 31},
+    diagnostics_dir="diagnostics",
+)
 ```
 
 ## Installation

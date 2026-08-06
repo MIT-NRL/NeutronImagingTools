@@ -6,10 +6,11 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import imageio.v2 as imageio
 import numpy as np
@@ -196,7 +197,7 @@ def scale_points_yx(points_yx, binning=(1, 1)):
 def odd_size_from_binning(base_size, bin_factor):
     """Scale a filter size by binning while keeping the result positive and odd."""
     scaled = base_size / float(bin_factor)
-    odd = max(1, int(round(scaled)))
+    odd = max(1, round(scaled))
     if odd % 2 == 0:
         lower = max(1, odd - 1)
         upper = odd + 1
@@ -493,6 +494,218 @@ def print_tiff_metadata_summary(data, fields=("angle", "reactor_power_thm", "rea
         print(f"    mean step:     {summary['mean_step']}")
 
     return summaries
+
+
+def _sample_finite_values(array, max_values=500_000):
+    """Return a bounded finite sample for diagnostic display scaling."""
+    values = np.asarray(array).reshape(-1)
+    stride = max(1, int(np.ceil(values.size / max_values)))
+    values = values[::stride]
+    return np.asarray(values[np.isfinite(values)], dtype=np.float64)
+
+
+def _diagnostic_limits(arrays, *, percentiles=(0.5, 99.5), symmetric=False):
+    samples = [_sample_finite_values(array) for array in arrays]
+    samples = [sample for sample in samples if sample.size]
+    if not samples:
+        return (None, None)
+    values = np.concatenate(samples)
+    if symmetric:
+        limit = float(np.percentile(np.abs(values), percentiles[1]))
+        limit = max(limit, float(np.finfo(np.float32).eps))
+        return (-limit, limit)
+    lower, upper = np.percentile(values, percentiles)
+    if lower == upper:
+        upper = lower + float(np.finfo(np.float32).eps)
+    return (float(lower), float(upper))
+
+
+def _background_diagnostic_limits(
+    arrays,
+    *,
+    sigma_width=8.0,
+    percentiles=(0.5, 99.5),
+):
+    samples = [_sample_finite_values(array) for array in arrays]
+    samples = [sample for sample in samples if sample.size]
+    if not samples:
+        return (None, None)
+    values = np.concatenate(samples)
+    center = float(np.median(values))
+    sigma = 1.4826 * float(np.median(np.abs(values - center)))
+    if not np.isfinite(sigma) or sigma <= np.finfo(np.float32).eps:
+        return _diagnostic_limits(arrays, percentiles=percentiles)
+    return (center - sigma_width * sigma, center + sigma_width * sigma)
+
+
+class _TomographyDiagnosticWriter:
+    """Headless, opt-in PNG writer for tomography preprocessing stages."""
+
+    def __init__(
+        self,
+        directory,
+        *,
+        projection_index,
+        sinogram_row,
+        percentiles=(0.5, 99.5),
+        background_sigma=8.0,
+    ):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.projection_index = int(projection_index)
+        self.sinogram_row = int(sinogram_row)
+        self.percentiles = tuple(percentiles)
+        self.background_sigma = float(background_sigma)
+        self.files = []
+
+    @staticmethod
+    def _new_figure(*, figsize):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        figure = Figure(figsize=figsize, constrained_layout=True)
+        FigureCanvasAgg(figure)
+        return figure
+
+    def _save(self, figure, filename):
+        output_path = self.directory / filename
+        figure.savefig(output_path, dpi=200)
+        figure.clear()
+        self.files.append(output_path)
+        return output_path
+
+    def image(self, image, filename, *, title, cmap="gray", limits=None):
+        if limits is None:
+            limits = _diagnostic_limits(
+                (image,),
+                percentiles=self.percentiles,
+            )
+        figure = self._new_figure(figsize=(9, 6))
+        axis = figure.subplots()
+        displayed = axis.imshow(image, cmap=cmap, vmin=limits[0], vmax=limits[1])
+        axis.set(title=title, xlabel="x pixel", ylabel="y pixel")
+        figure.colorbar(displayed, ax=axis, label="Image value")
+        return self._save(figure, filename)
+
+    def comparison(
+        self,
+        before,
+        after,
+        filename,
+        *,
+        title,
+        background_samples=None,
+        show_mask=False,
+    ):
+        before = np.asarray(before, dtype=np.float32)
+        after = np.asarray(after, dtype=np.float32)
+        difference = after - before
+        if background_samples is None:
+            image_limits = _diagnostic_limits(
+                (before, after),
+                percentiles=self.percentiles,
+            )
+        else:
+            image_limits = _background_diagnostic_limits(
+                background_samples,
+                sigma_width=self.background_sigma,
+                percentiles=self.percentiles,
+            )
+        difference_limits = _diagnostic_limits(
+            (difference,),
+            percentiles=self.percentiles,
+            symmetric=True,
+        )
+
+        column_count = 4 if show_mask else 3
+        figure = self._new_figure(figsize=(6 * column_count, 5.5))
+        axes = figure.subplots(1, column_count, sharex=True, sharey=True)
+        original_display = axes[0].imshow(
+            before,
+            cmap="gray",
+            vmin=image_limits[0],
+            vmax=image_limits[1],
+        )
+        axes[0].set_title("Before")
+        axes[1].imshow(
+            after,
+            cmap="gray",
+            vmin=image_limits[0],
+            vmax=image_limits[1],
+        )
+        axes[1].set_title("After")
+        difference_display = axes[2].imshow(
+            difference,
+            cmap="coolwarm",
+            vmin=difference_limits[0],
+            vmax=difference_limits[1],
+        )
+        axes[2].set_title("After - before")
+        if show_mask:
+            changed = before != after
+            changed &= ~(np.isnan(before) & np.isnan(after))
+            axes[3].imshow(changed, cmap="gray", vmin=0, vmax=1)
+            axes[3].set_title(f"Changed pixels ({100 * changed.mean():.5f}%)")
+        for axis in axes:
+            axis.set_xlabel("x pixel")
+        axes[0].set_ylabel("y pixel")
+        figure.colorbar(
+            original_display,
+            ax=axes[:2],
+            label="Image value",
+            shrink=0.85,
+        )
+        figure.colorbar(
+            difference_display,
+            ax=axes[2],
+            label="Difference",
+            shrink=0.85,
+        )
+        figure.suptitle(title)
+        return self._save(figure, filename)
+
+    def outlier_summary(self, diagnostics, filename="03_outlier_summary.png"):
+        projections = diagnostics.get("projections")
+        if projections is None:
+            return None
+        changed = np.atleast_1d(projections["changed_fraction_per_image"])
+        bright = np.atleast_1d(projections["bright_fraction_per_image"])
+        dark = np.atleast_1d(projections["dark_fraction_per_image"])
+        thresholds = np.broadcast_to(np.asarray(projections["dif"]), changed.shape)
+
+        figure = self._new_figure(figsize=(11, 7))
+        changed_axis, threshold_axis = figure.subplots(2, 1, sharex=True)
+        indices = np.arange(changed.size)
+        changed_axis.plot(indices, 100 * changed, label="all", color="black")
+        changed_axis.plot(indices, 100 * bright, label="bright", alpha=0.8)
+        changed_axis.plot(indices, 100 * dark, label="dark", alpha=0.8)
+        changed_axis.set(ylabel="Pixels changed (%)", title="Outlier filtering by projection")
+        changed_axis.legend()
+        threshold_axis.plot(indices, thresholds, color="tab:purple")
+        threshold_axis.set(xlabel="Projection index", ylabel="dif threshold")
+        return self._save(figure, filename)
+
+    def dose_summary(
+        self,
+        before_signal,
+        after_signal,
+        filename="05_dose_normalization.png",
+    ):
+        before_signal = np.asarray(before_signal)
+        after_signal = np.asarray(after_signal)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            multiplier = after_signal / before_signal
+
+        figure = self._new_figure(figsize=(11, 7))
+        signal_axis, factor_axis = figure.subplots(2, 1, sharex=True)
+        indices = np.arange(before_signal.size)
+        signal_axis.plot(indices, before_signal, label="before")
+        signal_axis.plot(indices, after_signal, label="after")
+        signal_axis.set(ylabel="Mean ROI transmission", title="Dose normalization")
+        signal_axis.legend()
+        factor_axis.plot(indices, multiplier, color="tab:green")
+        factor_axis.set(xlabel="Projection index", ylabel="Applied multiplier")
+        return self._save(figure, filename)
 
 
 def filter_tomography_outliers(
@@ -819,9 +1032,69 @@ def preprocess_for_reconstruction(
     beam_roi_is_binned=False,
     binning=(1, 1),
     ncore=None,
+    diagnostics_dir=None,
+    diagnostic_projection_index=None,
+    diagnostic_sinogram_row=None,
+    diagnostic_coordinates_are_binned=False,
+    diagnostic_percentiles=(0.5, 99.5),
+    diagnostic_background_sigma=8.0,
+    return_diagnostics=False,
 ):
-    """Run common post-normalization preprocessing: beam ROI, stripe removal, and ``minus_log``."""
+    """Run beam normalization, stripe removal, and ``minus_log``.
+
+    Diagnostic PNG export is disabled unless ``diagnostics_dir`` is provided.
+    When enabled, figures are rendered headlessly and include dose-normalization
+    trends, background-enhanced before/after panels, stripe-removal sinograms,
+    and final attenuation previews. Diagnostic spatial coordinates are assumed
+    to refer to the unbinned detector unless
+    ``diagnostic_coordinates_are_binned=True``.
+    """
+    projections = np.asarray(data.projections)
+    projection_index = (
+        projections.shape[0] // 2
+        if diagnostic_projection_index is None
+        else int(diagnostic_projection_index)
+    )
+    if not 0 <= projection_index < projections.shape[0]:
+        raise IndexError("diagnostic_projection_index is outside the projection stack")
+
+    ybin, _ = tuple(binning)
+    if diagnostic_sinogram_row is None:
+        sinogram_row = projections.shape[1] // 2
+    else:
+        sinogram_row = int(diagnostic_sinogram_row)
+        if not diagnostic_coordinates_are_binned:
+            sinogram_row //= ybin
+    if not 0 <= sinogram_row < projections.shape[1]:
+        raise IndexError("diagnostic_sinogram_row is outside the projection height")
+
+    writer = None
+    if diagnostics_dir is not None:
+        writer = _TomographyDiagnosticWriter(
+            diagnostics_dir,
+            projection_index=projection_index,
+            sinogram_row=sinogram_row,
+            percentiles=diagnostic_percentiles,
+            background_sigma=diagnostic_background_sigma,
+        )
+
+    scaled_roi = None
     if beam_roi is not None:
+        scaled_roi = (
+            list(beam_roi)
+            if beam_roi_is_binned
+            else scale_roi_yx(beam_roi, binning)
+        )
+        if writer is not None:
+            y_start, x_start, y_stop, x_stop = scaled_roi
+            before_dose_projection = data.projections[projection_index].copy()
+            before_dose_background = _sample_finite_values(
+                data.projections[:, y_start:y_stop, x_start:x_stop]
+            )
+            before_dose_signal = np.nanmean(
+                data.projections[:, y_start:y_stop, x_start:x_stop],
+                axis=(1, 2),
+            )
         data = normalize_beam_roi(
             data,
             beam_roi,
@@ -829,16 +1102,329 @@ def preprocess_for_reconstruction(
             roi_is_binned=beam_roi_is_binned,
             ncore=ncore,
         )
+        if writer is not None:
+            after_dose_background = _sample_finite_values(
+                data.projections[:, y_start:y_stop, x_start:x_stop]
+            )
+            after_dose_signal = np.nanmean(
+                data.projections[:, y_start:y_stop, x_start:x_stop],
+                axis=(1, 2),
+            )
+            writer.comparison(
+                before_dose_projection,
+                data.projections[projection_index],
+                "05_dose_normalization_projection.png",
+                title=f"Projection {projection_index}: dose normalization",
+                background_samples=(
+                    before_dose_background,
+                    after_dose_background,
+                ),
+            )
+            writer.dose_summary(before_dose_signal, after_dose_signal)
 
     stripe_kwargs = {} if stripe_kwargs is None else dict(stripe_kwargs)
+    before_stripe_background_projection = None
+    before_stripe_background_sinogram = None
+    if writer is not None:
+        before_stripe_projection = data.projections[projection_index].copy()
+        before_stripe_sinogram = data.projections[:, sinogram_row, :].copy()
+        if scaled_roi is not None:
+            y_start, x_start, y_stop, x_stop = scaled_roi
+            before_stripe_background_projection = _sample_finite_values(
+                data.projections[
+                    projection_index,
+                    y_start:y_stop,
+                    x_start:x_stop,
+                ]
+            )
+            before_stripe_background_sinogram = _sample_finite_values(
+                data.projections[:, sinogram_row, x_start:x_stop]
+            )
     projections = remove_tomography_stripes(
         data.projections,
         binning=binning,
         ncore=ncore,
         **stripe_kwargs,
     )
+    if writer is not None:
+        background_projection_samples = None
+        background_sinogram_samples = None
+        if scaled_roi is not None:
+            y_start, x_start, y_stop, x_stop = scaled_roi
+            background_projection_samples = (
+                before_stripe_background_projection,
+                _sample_finite_values(
+                    projections[projection_index, y_start:y_stop, x_start:x_stop]
+                ),
+            )
+            background_sinogram_samples = (
+                before_stripe_background_sinogram,
+                _sample_finite_values(projections[:, sinogram_row, x_start:x_stop]),
+            )
+        writer.comparison(
+            before_stripe_projection,
+            projections[projection_index],
+            "06_stripe_removal_projection.png",
+            title=f"Projection {projection_index}: stripe removal",
+            background_samples=background_projection_samples,
+        )
+        writer.comparison(
+            before_stripe_sinogram,
+            projections[:, sinogram_row, :],
+            "06_stripe_removal_sinogram.png",
+            title=f"Sinogram row {sinogram_row}: stripe removal",
+            background_samples=background_sinogram_samples,
+        )
+
     projections = linearize_projections(projections, ncore=ncore)
-    return replace(data, projections=projections)
+    data = replace(data, projections=projections)
+    if writer is not None:
+        writer.image(
+            projections[projection_index],
+            "07_attenuation_projection.png",
+            title=f"Projection {projection_index}: attenuation",
+        )
+        writer.image(
+            projections[:, sinogram_row, :],
+            "07_attenuation_sinogram.png",
+            title=f"Sinogram row {sinogram_row}: attenuation",
+        )
+
+    if return_diagnostics:
+        diagnostics = {
+            "projection_index": projection_index,
+            "sinogram_row": sinogram_row,
+            "files": [] if writer is None else [str(path) for path in writer.files],
+        }
+        return data, diagnostics
+    return data
+
+
+def prepare_tomography_data(
+    data,
+    *,
+    reference_method="mad_adaptive",
+    reference_method_kwargs=None,
+    outlier_kwargs=None,
+    outlier_fields=("white_combined", "dark_combined", "projections"),
+    white_shift_points=None,
+    white_shift_kwargs=None,
+    beam_roi=None,
+    beam_roi_is_binned=False,
+    stripe_kwargs=None,
+    binning=(1, 1),
+    ncore=None,
+    diagnostics_dir=None,
+    diagnostic_projection_index=None,
+    diagnostic_sinogram_row=None,
+    diagnostic_coordinates_are_binned=False,
+    diagnostic_percentiles=(0.5, 99.5),
+    diagnostic_background_sigma=8.0,
+    return_diagnostics=False,
+):
+    """Run the standard raw-to-attenuation tomography preparation pipeline.
+
+    The processing order is reference merging, symmetric raw outlier removal,
+    optional white-field alignment, white/dark normalization, optional dose
+    normalization, stripe removal, then ``minus_log``. White-field alignment
+    is disabled unless ``white_shift_points`` is supplied.
+
+    Set ``diagnostics_dir`` to export headless PNG checkpoints. The default is
+    ``None``, which performs no plotting and introduces no diagnostic copies.
+    When ``return_diagnostics=True``, return ``(data, diagnostics)`` with the
+    outlier statistics and paths of any exported figures.
+    """
+    projections = np.asarray(data.projections)
+    projection_index = (
+        projections.shape[0] // 2
+        if diagnostic_projection_index is None
+        else int(diagnostic_projection_index)
+    )
+    if not 0 <= projection_index < projections.shape[0]:
+        raise IndexError("diagnostic_projection_index is outside the projection stack")
+
+    ybin, _ = tuple(binning)
+    if diagnostic_sinogram_row is None:
+        sinogram_row = projections.shape[1] // 2
+    else:
+        sinogram_row = int(diagnostic_sinogram_row)
+        if not diagnostic_coordinates_are_binned:
+            sinogram_row //= ybin
+    if not 0 <= sinogram_row < projections.shape[1]:
+        raise IndexError("diagnostic_sinogram_row is outside the projection height")
+
+    writer = None
+    if diagnostics_dir is not None:
+        writer = _TomographyDiagnosticWriter(
+            diagnostics_dir,
+            projection_index=projection_index,
+            sinogram_row=sinogram_row,
+            percentiles=diagnostic_percentiles,
+            background_sigma=diagnostic_background_sigma,
+        )
+        writer.image(
+            projections[projection_index],
+            "01_raw_projection.png",
+            title=f"Raw projection {projection_index}",
+        )
+
+    data = combine_tomography_references(
+        data,
+        method=reference_method,
+        method_kwargs=reference_method_kwargs,
+    )
+    if writer is not None:
+        writer.image(
+            data.white_combined,
+            "02_merged_white_field.png",
+            title=f"Merged white field ({reference_method})",
+        )
+        writer.image(
+            data.dark_combined,
+            "02_merged_dark_field.png",
+            title=f"Merged dark field ({reference_method})",
+        )
+
+    outlier_options = {} if outlier_kwargs is None else dict(outlier_kwargs)
+    outlier_options.pop("return_diagnostics", None)
+    outlier_options.setdefault("ncore", ncore)
+    need_outlier_diagnostics = writer is not None or return_diagnostics
+    unfiltered = data if writer is not None else None
+    outlier_result = filter_tomography_outliers(
+        data,
+        fields=outlier_fields,
+        return_diagnostics=need_outlier_diagnostics,
+        **outlier_options,
+    )
+    if need_outlier_diagnostics:
+        data, outlier_diagnostics = outlier_result
+    else:
+        data = outlier_result
+        outlier_diagnostics = None
+    if writer is not None:
+        if "projections" in outlier_diagnostics:
+            writer.comparison(
+                unfiltered.projections[projection_index],
+                data.projections[projection_index],
+                "03_outliers_projection_selected.png",
+                title=f"Projection {projection_index}: outlier removal",
+                show_mask=True,
+            )
+            changed_fraction = np.atleast_1d(
+                outlier_diagnostics["projections"]["changed_fraction_per_image"]
+            )
+            worst_index = int(np.argmax(changed_fraction))
+            writer.comparison(
+                unfiltered.projections[worst_index],
+                data.projections[worst_index],
+                "03_outliers_projection_most_changed.png",
+                title=(
+                    f"Projection {worst_index}: most outlier corrections "
+                    f"({100 * changed_fraction[worst_index]:.5f}%)"
+                ),
+                show_mask=True,
+            )
+        if "white_combined" in outlier_diagnostics:
+            writer.comparison(
+                unfiltered.white_combined,
+                data.white_combined,
+                "03_outliers_white_field.png",
+                title="Merged white field: outlier removal",
+                show_mask=True,
+            )
+        if "dark_combined" in outlier_diagnostics:
+            writer.comparison(
+                unfiltered.dark_combined,
+                data.dark_combined,
+                "03_outliers_dark_field.png",
+                title="Merged dark field: outlier removal",
+                show_mask=True,
+            )
+        writer.outlier_summary(outlier_diagnostics)
+        del unfiltered
+
+    if white_shift_points is not None:
+        unshifted_white = data.white_combined
+        shift_options = {} if white_shift_kwargs is None else dict(white_shift_kwargs)
+        shift_options.setdefault("projection_index", projection_index)
+        shift_options.setdefault("coordinates_are_binned", False)
+        shift_options.setdefault("binning", binning)
+        data = align_whitefield_from_points(
+            data,
+            white_shift_points,
+            **shift_options,
+        )
+        if writer is not None:
+            writer.comparison(
+                unshifted_white,
+                data.white_shifted,
+                "03_white_field_alignment.png",
+                title=(
+                    "White-field alignment "
+                    f"(dy={data.white_shift[0]:.3f}, dx={data.white_shift[1]:.3f})"
+                ),
+            )
+
+    data = normalize_white_dark(data)
+    normalized_residual_diagnostics = None
+    if writer is not None:
+        writer.image(
+            data.projections[projection_index],
+            "04_white_dark_normalized.png",
+            title=f"Projection {projection_index}: white/dark normalized",
+            limits=(0.0, 1.2),
+        )
+        residual_options = {
+            key: outlier_options[key]
+            for key in ("size", "sigma_multiplier", "backend", "ncore")
+            if key in outlier_options
+        }
+        residual_candidate, normalized_residual_diagnostics = remove_outliers(
+            data.projections[projection_index],
+            dif="auto",
+            return_diagnostics=True,
+            **residual_options,
+        )
+        writer.comparison(
+            data.projections[projection_index],
+            residual_candidate,
+            "04_normalized_residual_outlier_check.png",
+            title=(
+                f"Projection {projection_index}: residual outlier candidates "
+                "(diagnostic only)"
+            ),
+            show_mask=True,
+        )
+
+    data, preprocessing_diagnostics = preprocess_for_reconstruction(
+        data,
+        stripe_kwargs=stripe_kwargs,
+        beam_roi=beam_roi,
+        beam_roi_is_binned=beam_roi_is_binned,
+        binning=binning,
+        ncore=ncore,
+        diagnostics_dir=diagnostics_dir,
+        diagnostic_projection_index=projection_index,
+        diagnostic_sinogram_row=sinogram_row,
+        diagnostic_coordinates_are_binned=True,
+        diagnostic_percentiles=diagnostic_percentiles,
+        diagnostic_background_sigma=diagnostic_background_sigma,
+        return_diagnostics=True,
+    )
+
+    if return_diagnostics:
+        diagnostic_files = [] if writer is None else [str(path) for path in writer.files]
+        diagnostic_files.extend(preprocessing_diagnostics["files"])
+        diagnostics = {
+            "outliers": outlier_diagnostics,
+            "normalized_residual_check": normalized_residual_diagnostics,
+            "preprocessing": preprocessing_diagnostics,
+            "projection_index": projection_index,
+            "sinogram_row": sinogram_row,
+            "files": diagnostic_files,
+        }
+        return data, diagnostics
+    return data
 
 
 def _extract_first_float(value):
@@ -1839,47 +2425,48 @@ def bin_reconstruction_volume_3d(input_dir, output_dir, binning=(2, 2, 2), file_
 
 
 __all__ = [
-    "TomographyData",
     "LeapGeometryInfo",
-    "ReconChunkResult",
     "LeapVolumeResult",
-    "load_reconstruction_config",
-    "save_reconstruction_config",
-    "merge_config",
-    "slice_from_pair",
-    "crop2d_from_config",
-    "crop3d_from_config",
-    "scale_roi_yx",
-    "scale_points_yx",
-    "odd_size_from_binning",
-    "load_test_images",
-    "read_tiff_metadata",
-    "load_tomography_inputs",
-    "summarize_angles",
-    "print_angle_summary",
-    "print_tiff_metadata_summary",
-    "filter_tomography_gammas",
-    "filter_tomography_outliers",
-    "combine_tomography_references",
+    "ReconChunkResult",
+    "TomographyData",
     "align_whitefield_from_points",
-    "normalize_white_dark",
-    "normalize_beam_roi",
-    "remove_tomography_stripes",
-    "linearize_projections",
-    "preprocess_for_reconstruction",
-    "pixel_size_from_tiff_tags",
+    "apply_leap_center_and_tilt",
+    "bin_reconstruction_volume_3d",
+    "combine_tomography_references",
+    "compute_chunk_layout",
     "create_leap_model",
     "create_leap_model_from_data",
-    "estimate_leap_center_and_tilt",
-    "apply_leap_center_and_tilt",
-    "prepare_leap_geometry",
-    "reconstruct_leap_preview_slice",
-    "compute_chunk_layout",
-    "run_leap_iterative_method",
-    "reconstruct_leap_chunk",
-    "reconstruct_leap_volume",
+    "crop2d_from_config",
+    "crop3d_from_config",
     "crop_reconstruction_volume",
-    "save_reconstruction_chunk",
-    "bin_reconstruction_volume_3d",
+    "estimate_leap_center_and_tilt",
+    "filter_tomography_gammas",
+    "filter_tomography_outliers",
+    "linearize_projections",
+    "load_reconstruction_config",
+    "load_test_images",
+    "load_tomography_inputs",
+    "merge_config",
+    "normalize_beam_roi",
+    "normalize_white_dark",
+    "odd_size_from_binning",
+    "pixel_size_from_tiff_tags",
+    "prepare_leap_geometry",
+    "prepare_tomography_data",
+    "preprocess_for_reconstruction",
+    "print_angle_summary",
+    "print_tiff_metadata_summary",
+    "read_tiff_metadata",
+    "reconstruct_leap_chunk",
+    "reconstruct_leap_preview_slice",
+    "reconstruct_leap_volume",
+    "remove_tomography_stripes",
+    "run_leap_iterative_method",
     "save_reconstructed_slices",
+    "save_reconstruction_chunk",
+    "save_reconstruction_config",
+    "scale_points_yx",
+    "scale_roi_yx",
+    "slice_from_pair",
+    "summarize_angles",
 ]

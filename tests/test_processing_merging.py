@@ -1,11 +1,15 @@
+from dataclasses import replace
+
 import numpy as np
 
+from neutron_imaging_tools import reconstruction
 from neutron_imaging_tools.radiography import process_radiography_groups
 from neutron_imaging_tools.reconstruction import (
     TomographyData,
     combine_tomography_references,
     filter_tomography_outliers,
     normalize_white_dark,
+    prepare_tomography_data,
 )
 
 
@@ -179,3 +183,102 @@ def test_tomography_filter_combines_references_before_filtering():
         "dark_combined",
         "projections",
     }
+
+
+def _patch_post_normalization_steps(monkeypatch):
+    def unchanged_beam_normalization(data, roi, **kwargs):
+        return replace(data, projections=data.projections.copy())
+
+    monkeypatch.setattr(
+        reconstruction,
+        "normalize_beam_roi",
+        unchanged_beam_normalization,
+    )
+    monkeypatch.setattr(
+        reconstruction,
+        "remove_tomography_stripes",
+        lambda projections, **kwargs: projections.copy(),
+    )
+    monkeypatch.setattr(
+        reconstruction,
+        "linearize_projections",
+        lambda projections, **kwargs: -np.log(projections),
+    )
+
+
+def _diagnostic_tomography_data():
+    shape = (17, 19)
+    projections = np.full((4, *shape), 55.0, dtype=np.float32)
+    projections[2, 8, 9] = 500.0
+    white = np.full((3, *shape), 100.0, dtype=np.float32)
+    dark = np.full((3, *shape), 10.0, dtype=np.float32)
+    return TomographyData(
+        projections=projections,
+        white_field=white,
+        dark_field=dark,
+    )
+
+
+def test_prepare_tomography_data_disables_diagnostics_by_default(
+    monkeypatch,
+    tmp_path,
+):
+    _patch_post_normalization_steps(monkeypatch)
+    unused_directory = tmp_path / "unused"
+
+    prepared = prepare_tomography_data(
+        _diagnostic_tomography_data(),
+        reference_method="median",
+        outlier_kwargs={"dif": 100.0, "backend": "scipy"},
+        stripe_kwargs={},
+    )
+
+    np.testing.assert_allclose(prepared.projections, -np.log(0.5))
+    assert not unused_directory.exists()
+
+
+def test_prepare_tomography_data_exports_headless_diagnostics(
+    monkeypatch,
+    tmp_path,
+):
+    _patch_post_normalization_steps(monkeypatch)
+    diagnostics_dir = tmp_path / "diagnostics"
+
+    prepared, diagnostics = prepare_tomography_data(
+        _diagnostic_tomography_data(),
+        reference_method="median",
+        outlier_kwargs={"dif": 100.0, "backend": "scipy"},
+        beam_roi=[0, 0, 4, 4],
+        beam_roi_is_binned=True,
+        stripe_kwargs={},
+        diagnostics_dir=diagnostics_dir,
+        diagnostic_projection_index=1,
+        diagnostic_sinogram_row=8,
+        diagnostic_coordinates_are_binned=True,
+        return_diagnostics=True,
+    )
+
+    np.testing.assert_allclose(prepared.projections, -np.log(0.5))
+    expected_files = {
+        "01_raw_projection.png",
+        "02_merged_white_field.png",
+        "02_merged_dark_field.png",
+        "03_outliers_projection_selected.png",
+        "03_outliers_projection_most_changed.png",
+        "03_outliers_white_field.png",
+        "03_outliers_dark_field.png",
+        "03_outlier_summary.png",
+        "04_white_dark_normalized.png",
+        "04_normalized_residual_outlier_check.png",
+        "05_dose_normalization_projection.png",
+        "05_dose_normalization.png",
+        "06_stripe_removal_projection.png",
+        "06_stripe_removal_sinogram.png",
+        "07_attenuation_projection.png",
+        "07_attenuation_sinogram.png",
+    }
+    assert {path.name for path in diagnostics_dir.glob("*.png")} == expected_files
+    assert len(diagnostics["files"]) == len(expected_files)
+    assert diagnostics["projection_index"] == 1
+    assert diagnostics["sinogram_row"] == 8
+    assert diagnostics["normalized_residual_check"]["changed_fraction"] == 0.0

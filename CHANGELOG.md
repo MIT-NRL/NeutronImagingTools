@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3 - 2026-08-05
+
+- Added `prepare_tomography_data` for the complete reference-merging, outlier
+  filtering, normalization, stripe-removal, and attenuation pipeline, with
+  white-field alignment remaining explicitly opt-in.
+- Added optional headless PNG diagnostics for merged references, selected and
+  worst-case outlier corrections, residual transmission outliers, dose
+  normalization, stripe removal, and attenuation output.
+- Added robust background-focused display scaling for dose and stripe panels,
+  plus per-projection dose and outlier summary plots.
+
 ## 0.2.2 - 2026-08-05
 
 - Added `reconstruct_leap_volume` for complete crop-aware LEAP reconstruction

@@ -28,6 +28,7 @@ def test_public_imports():
     assert callable(nit.normalization.normalize)
     assert callable(nit.radiography.process_radiography_groups)
     assert callable(nit.reconstruction.filter_tomography_outliers)
+    assert callable(nit.reconstruction.prepare_tomography_data)
 
     # Direct aliases remain available for existing notebooks but are not part
     # of the documented wildcard-import API.
