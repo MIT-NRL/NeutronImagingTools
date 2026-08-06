@@ -167,6 +167,98 @@ class LeapVolumeReconstructionTests(unittest.TestCase):
             self.assertEqual(resumed_calls, 1)
             self.assertEqual(tifffile.imread(invalid_path).shape, (3, 4))
 
+    def test_chunk_diagnostics_retain_only_middle_fbp_slices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics_dir = Path(directory) / "diagnostics"
+            original = reconstruction.reconstruct_leap_chunk
+            captured_results = []
+
+            def capture_chunk_results(*args, **kwargs):
+                self.assertFalse(kwargs["keep_fbp"])
+                self.assertIsNotNone(kwargs["fbp_preview_slice"])
+                result = original(*args, **kwargs)
+                captured_results.append(result)
+                return result
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=capture_chunk_results,
+            ):
+                result = self.run_export(
+                    directory,
+                    diagnostics_dir=diagnostics_dir,
+                )
+
+            diagnostic_files = sorted(
+                (diagnostics_dir / "reconstruction").glob("chunk_????_z_*.png")
+            )
+            self.assertEqual(len(diagnostic_files), 3)
+            self.assertEqual(result.diagnostics_dir, diagnostics_dir / "reconstruction")
+            self.assertTrue(all(item.fbp_recon is None for item in captured_results))
+            self.assertTrue(all(item.fbp_preview.ndim == 2 for item in captured_results))
+
+            with result.manifest_path.open("r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            self.assertTrue(all(
+                chunk["diagnostic_metrics"] is not None
+                for chunk in manifest["chunks"]
+            ))
+            self.assertTrue(all(
+                chunk["diagnostic_metrics"]["full"]["rmse"] == 0.0
+                for chunk in manifest["chunks"]
+            ))
+            boundary_path = (
+                diagnostics_dir
+                / "reconstruction"
+                / "chunk_boundary_continuity.json"
+            )
+            with boundary_path.open("r", encoding="utf-8") as stream:
+                boundary_diagnostics = json.load(stream)
+            self.assertEqual(len(boundary_diagnostics["boundaries"]), 2)
+            self.assertTrue(all(
+                boundary["boundary_to_neighbor_ratio"] == 1.0
+                for boundary in boundary_diagnostics["boundaries"]
+            ))
+            self.assertTrue(
+                (
+                    diagnostics_dir
+                    / "reconstruction"
+                    / "chunk_boundary_continuity.png"
+                ).is_file()
+            )
+
+    def test_resume_repeats_only_chunk_with_missing_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostics_dir = Path(directory) / "diagnostics"
+            first = self.run_export(directory, diagnostics_dir=diagnostics_dir)
+            with first.manifest_path.open("r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            missing_name = manifest["chunks"][1]["diagnostic_file"]
+            (diagnostics_dir / "reconstruction" / missing_name).unlink()
+
+            original = reconstruction.reconstruct_leap_chunk
+            resumed_calls = 0
+
+            def count_resumed_chunks(*args, **kwargs):
+                nonlocal resumed_calls
+                resumed_calls += 1
+                return original(*args, **kwargs)
+
+            with patch.object(
+                reconstruction,
+                "reconstruct_leap_chunk",
+                side_effect=count_resumed_chunks,
+            ):
+                resumed = self.run_export(
+                    directory,
+                    diagnostics_dir=diagnostics_dir,
+                )
+
+            self.assertTrue(resumed.complete)
+            self.assertEqual(resumed.skipped_chunks, 2)
+            self.assertEqual(resumed_calls, 1)
+
     def test_resume_repeats_failed_chunk_and_continues(self):
         with tempfile.TemporaryDirectory() as directory:
             original = reconstruction.reconstruct_leap_chunk

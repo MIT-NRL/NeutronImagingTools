@@ -1,10 +1,13 @@
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
+from neutron_imaging_tools import reconstruction
 from neutron_imaging_tools.reconstruction import (
     reconstruct_leap_chunk,
     run_leap_iterative_method,
@@ -25,6 +28,9 @@ class FakeLeapModel:
         self._num_z = num_z
         self._offset_z = 0.0
         self.received_filters = None
+        self.center_col = 0.0
+        self.tilt_degrees = 0.0
+        self.converted = False
 
     def z_samples(self):
         return np.arange(self._num_z, dtype=np.float32)
@@ -35,6 +41,21 @@ class FakeLeapModel:
 
     def set_numZ(self, num_z):
         self._num_z = int(num_z)
+
+    def set_centerCol(self, center_col):
+        self.center_col = float(center_col)
+
+    def set_default_volume(self):
+        return None
+
+    def convert_to_modularbeam(self):
+        self.converted = True
+
+    def rotate_detector(self, tilt_degrees):
+        self.tilt_degrees = float(tilt_degrees)
+
+    def FBP_slice(self, projections, islice, coord):
+        return np.full((4, 4), self.tilt_degrees, dtype=np.float32)
 
     def get_offsetZ(self):
         return self._offset_z
@@ -169,6 +190,28 @@ class LeapFilterFactoryTests(unittest.TestCase):
         np.testing.assert_array_equal(result.fbp_recon, 1.0)
         np.testing.assert_array_equal(result.recon, 3.0)
 
+    def test_chunk_can_retain_one_fbp_preview_without_copying_volume(self):
+        fake_leap = SimpleNamespace(tomographicModels=FakeLeapModel)
+        parent_model = FakeLeapModel(num_z=7)
+
+        with patch.dict(sys.modules, {"leapctype": fake_leap}):
+            result = reconstruct_leap_chunk(
+                parent_model,
+                np.zeros((5, 7, 4), dtype=np.float32),
+                slice_start=2,
+                chunk_size=3,
+                pad_each=1,
+                iterative_method="RWLS",
+                num_iter=1,
+                fbp_preview_slice=3,
+            )
+
+        self.assertIsNone(result.fbp_recon)
+        self.assertEqual(result.fbp_preview.shape, (4, 4))
+        self.assertEqual(result.fbp_preview_slice, 3)
+        np.testing.assert_array_equal(result.fbp_preview, 1.0)
+        np.testing.assert_array_equal(result.recon, 3.0)
+
     def test_prebuilt_filter_bound_to_different_model_is_rejected(self):
         active_model = FakeLeapModel()
         other_model = FakeLeapModel()
@@ -182,6 +225,35 @@ class LeapFilterFactoryTests(unittest.TestCase):
                 num_iter=1,
                 filters=FakeFilterSequence(other_model),
             )
+
+    def test_geometry_diagnostic_isolates_tilt_on_one_slice(self):
+        model = FakeLeapModel(num_z=7)
+        info = reconstruction.LeapGeometryInfo(model=model)
+        data = SimpleNamespace(projections=np.zeros((5, 7, 4), dtype=np.float32))
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            reconstruction,
+            "create_leap_model_from_data",
+            return_value=info,
+        ), patch.object(
+            reconstruction,
+            "estimate_leap_center_and_tilt",
+            return_value=(2.5, 1.25),
+        ):
+            result = reconstruction.prepare_leap_geometry(
+                data,
+                diagnostics_dir=directory,
+            )
+
+            diagnostic_path = Path(directory) / "08_geometry_tilt_comparison.png"
+            self.assertTrue(diagnostic_path.is_file())
+            self.assertGreater(diagnostic_path.stat().st_size, 0)
+
+        self.assertIs(result.model, model)
+        self.assertEqual(result.center_col, 2.5)
+        self.assertEqual(result.tilt_degrees, 1.25)
+        self.assertTrue(model.converted)
+        self.assertEqual(model.tilt_degrees, 1.25)
 
     def test_fbp_does_not_evaluate_filter_factory(self):
         def fail_if_called(model):

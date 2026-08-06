@@ -56,6 +56,14 @@ prepared = nit.reconstruction.prepare_tomography_data(
     stripe_kwargs={"snr": 2, "la_size": 163, "sm_size": 31},
     diagnostics_dir="diagnostics",
 )
+
+# Chunked reconstruction can save one FBP/iterative diagnostic slice per chunk.
+result = nit.reconstruction.reconstruct_leap_volume(
+    leap_model,
+    prepared.projections,
+    output_dir="reconstruction",
+    diagnostics_dir="diagnostics",
+)
 ```
 
 ## Installation

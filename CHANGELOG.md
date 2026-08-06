@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.4 - 2026-08-05
+
+- Added optional center-corrected/no-tilt versus tilt-corrected LEAP geometry
+  diagnostics using one FBP slice.
+- Added memory-bounded per-chunk FBP, iterative, and difference PNGs that retain
+  only the middle 2-D FBP slice, with reconstruction settings, crop bounds, and
+  quantitative difference metrics embedded in each figure.
+- Added resumable diagnostic validation and chunk-boundary continuity screening
+  as both PNG and JSON output.
+- Expanded outlier figures with backend, filter size, threshold, sigma setting,
+  and total/bright/dark corrected-pixel percentages.
+
 ## 0.2.3 - 2026-08-05
 
 - Added `prepare_tomography_data` for the complete reference-merging, outlier

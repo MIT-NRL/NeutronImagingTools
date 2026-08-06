@@ -9,6 +9,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ class ReconChunkResult:
     row_range: Any
     model: Any
     fbp_recon: np.ndarray | None = None
+    fbp_preview: np.ndarray | None = None
+    fbp_preview_slice: int | None = None
 
 
 @dataclass
@@ -96,6 +99,7 @@ class LeapVolumeResult:
     elapsed_seconds: float
     complete: bool
     volume: np.ndarray | None = None
+    diagnostics_dir: Path | None = None
 
 
 def load_reconstruction_config(path):
@@ -538,6 +542,34 @@ def _background_diagnostic_limits(
     return (center - sigma_width * sigma, center + sigma_width * sigma)
 
 
+def _diagnostic_value_at(value, index):
+    values = np.asarray(value)
+    if values.ndim == 0:
+        return float(values)
+    return float(values[min(int(index), values.size - 1)])
+
+
+def _format_outlier_details(diagnostics, index=0):
+    """Format filter settings and per-image correction rates for a PNG title."""
+    changed = 100 * _diagnostic_value_at(
+        diagnostics["changed_fraction_per_image"], index
+    )
+    bright = 100 * _diagnostic_value_at(
+        diagnostics["bright_fraction_per_image"], index
+    )
+    dark = 100 * _diagnostic_value_at(
+        diagnostics["dark_fraction_per_image"], index
+    )
+    threshold = _diagnostic_value_at(diagnostics["dif"], index)
+    sigma_multiplier = diagnostics.get("sigma_multiplier")
+    sigma_text = "manual" if sigma_multiplier is None else f"{sigma_multiplier:g} sigma"
+    return (
+        f"backend={diagnostics['backend']}, size={diagnostics['size']}, "
+        f"dif={threshold:.5g} ({sigma_text}); corrected={changed:.5f}% "
+        f"[bright={bright:.5f}%, dark={dark:.5f}%]"
+    )
+
+
 class _TomographyDiagnosticWriter:
     """Headless, opt-in PNG writer for tomography preprocessing stages."""
 
@@ -596,6 +628,11 @@ class _TomographyDiagnosticWriter:
         title,
         background_samples=None,
         show_mask=False,
+        details=None,
+        before_label="Before",
+        after_label="After",
+        difference_label="After - before",
+        crop_bounds=None,
     ):
         before = np.asarray(before, dtype=np.float32)
         after = np.asarray(after, dtype=np.float32)
@@ -626,21 +663,21 @@ class _TomographyDiagnosticWriter:
             vmin=image_limits[0],
             vmax=image_limits[1],
         )
-        axes[0].set_title("Before")
+        axes[0].set_title(before_label)
         axes[1].imshow(
             after,
             cmap="gray",
             vmin=image_limits[0],
             vmax=image_limits[1],
         )
-        axes[1].set_title("After")
+        axes[1].set_title(after_label)
         difference_display = axes[2].imshow(
             difference,
             cmap="coolwarm",
             vmin=difference_limits[0],
             vmax=difference_limits[1],
         )
-        axes[2].set_title("After - before")
+        axes[2].set_title(difference_label)
         if show_mask:
             changed = before != after
             changed &= ~(np.isnan(before) & np.isnan(after))
@@ -649,6 +686,21 @@ class _TomographyDiagnosticWriter:
         for axis in axes:
             axis.set_xlabel("x pixel")
         axes[0].set_ylabel("y pixel")
+        if crop_bounds is not None:
+            from matplotlib.patches import Rectangle
+
+            y_start, y_stop, x_start, x_stop = crop_bounds
+            for axis in axes[:2]:
+                axis.add_patch(
+                    Rectangle(
+                        (x_start, y_start),
+                        x_stop - x_start,
+                        y_stop - y_start,
+                        fill=False,
+                        edgecolor="tab:red",
+                        linewidth=1.5,
+                    )
+                )
         figure.colorbar(
             original_display,
             ax=axes[:2],
@@ -661,7 +713,7 @@ class _TomographyDiagnosticWriter:
             label="Difference",
             shrink=0.85,
         )
-        figure.suptitle(title)
+        figure.suptitle(title if details is None else f"{title}\n{details}")
         return self._save(figure, filename)
 
     def outlier_summary(self, diagnostics, filename="03_outlier_summary.png"):
@@ -683,6 +735,8 @@ class _TomographyDiagnosticWriter:
         changed_axis.legend()
         threshold_axis.plot(indices, thresholds, color="tab:purple")
         threshold_axis.set(xlabel="Projection index", ylabel="dif threshold")
+        details = _format_outlier_details(projections)
+        figure.suptitle(f"Outlier filtering summary\n{details}")
         return self._save(figure, filename)
 
     def dose_summary(
@@ -1309,6 +1363,10 @@ def prepare_tomography_data(
                 "03_outliers_projection_selected.png",
                 title=f"Projection {projection_index}: outlier removal",
                 show_mask=True,
+                details=_format_outlier_details(
+                    outlier_diagnostics["projections"],
+                    projection_index,
+                ),
             )
             changed_fraction = np.atleast_1d(
                 outlier_diagnostics["projections"]["changed_fraction_per_image"]
@@ -1323,6 +1381,10 @@ def prepare_tomography_data(
                     f"({100 * changed_fraction[worst_index]:.5f}%)"
                 ),
                 show_mask=True,
+                details=_format_outlier_details(
+                    outlier_diagnostics["projections"],
+                    worst_index,
+                ),
             )
         if "white_combined" in outlier_diagnostics:
             writer.comparison(
@@ -1331,6 +1393,9 @@ def prepare_tomography_data(
                 "03_outliers_white_field.png",
                 title="Merged white field: outlier removal",
                 show_mask=True,
+                details=_format_outlier_details(
+                    outlier_diagnostics["white_combined"]
+                ),
             )
         if "dark_combined" in outlier_diagnostics:
             writer.comparison(
@@ -1339,6 +1404,9 @@ def prepare_tomography_data(
                 "03_outliers_dark_field.png",
                 title="Merged dark field: outlier removal",
                 show_mask=True,
+                details=_format_outlier_details(
+                    outlier_diagnostics["dark_combined"]
+                ),
             )
         writer.outlier_summary(outlier_diagnostics)
         del unfiltered
@@ -1394,6 +1462,7 @@ def prepare_tomography_data(
                 "(diagnostic only)"
             ),
             show_mask=True,
+            details=_format_outlier_details(normalized_residual_diagnostics),
         )
 
     data, preprocessing_diagnostics = preprocess_for_reconstruction(
@@ -1580,9 +1649,17 @@ def prepare_leap_geometry(
     estimate_tilt=True,
     center_col=None,
     tilt_degrees=None,
+    diagnostics_dir=None,
+    diagnostic_slice_index=None,
+    diagnostic_percentiles=(0.5, 99.5),
     **model_kwargs,
 ):
-    """Create a LEAP model, optionally estimate geometry, then apply fixed geometry."""
+    """Create a LEAP model, optionally estimate geometry, then apply it.
+
+    When ``diagnostics_dir`` is provided, save one headless comparison of an
+    FBP slice with the final center but no detector tilt and the same slice
+    after tilt correction. Only the two 2-D preview slices are retained.
+    """
     info = create_leap_model_from_data(data, binning=binning, **model_kwargs)
     estimated_center, estimated_tilt = estimate_leap_center_and_tilt(
         info.model,
@@ -1592,7 +1669,67 @@ def prepare_leap_geometry(
     )
     center_col = estimated_center if center_col is None else center_col
     tilt_degrees = estimated_tilt if tilt_degrees is None else tilt_degrees
-    apply_leap_center_and_tilt(info.model, center_col=center_col, tilt_degrees=tilt_degrees)
+    if diagnostics_dir is None:
+        apply_leap_center_and_tilt(
+            info.model,
+            center_col=center_col,
+            tilt_degrees=tilt_degrees,
+        )
+    else:
+        apply_leap_center_and_tilt(
+            info.model,
+            center_col=center_col,
+            tilt_degrees=None,
+        )
+        total_slices = int(np.asarray(info.model.z_samples()).size)
+        slice_index = (
+            total_slices // 2
+            if diagnostic_slice_index is None
+            else int(diagnostic_slice_index)
+        )
+        if not 0 <= slice_index < total_slices:
+            raise IndexError("diagnostic_slice_index is outside the LEAP volume")
+        before_tilt = np.squeeze(
+            reconstruct_leap_preview_slice(
+                info.model,
+                data.projections,
+                slice_index=slice_index,
+            )
+        ).copy()
+        if tilt_degrees is not None:
+            apply_leap_center_and_tilt(
+                info.model,
+                center_col=center_col,
+                tilt_degrees=tilt_degrees,
+            )
+            after_tilt = np.squeeze(
+                reconstruct_leap_preview_slice(
+                    info.model,
+                    data.projections,
+                    slice_index=slice_index,
+                )
+            ).copy()
+        else:
+            after_tilt = before_tilt.copy()
+
+        writer = _TomographyDiagnosticWriter(
+            diagnostics_dir,
+            projection_index=0,
+            sinogram_row=0,
+            percentiles=diagnostic_percentiles,
+        )
+        center_text = "None" if center_col is None else f"{center_col:.4f}"
+        tilt_text = "None" if tilt_degrees is None else f"{tilt_degrees:.5f} deg"
+        writer.comparison(
+            before_tilt,
+            after_tilt,
+            "08_geometry_tilt_comparison.png",
+            title=f"Geometry diagnostic, z={slice_index}",
+            details=f"center={center_text}, tilt={tilt_text}",
+            before_label="Center corrected, no tilt",
+            after_label="Center and tilt corrected",
+            difference_label="Tilt corrected - no tilt",
+        )
     return replace(info, center_col=center_col, tilt_degrees=tilt_degrees)
 
 
@@ -1716,6 +1853,7 @@ def reconstruct_leap_chunk(
     filters=None,
     preconditioner="SQS",
     keep_fbp=False,
+    fbp_preview_slice=None,
     **iterative_kwargs,
 ):
     """Reconstruct one padded z chunk with FBP and optional refinement.
@@ -1723,6 +1861,8 @@ def reconstruct_leap_chunk(
     ``filters`` may be an existing LEAP ``filterSequence`` or, preferably for
     chunked reconstruction, a callable ``filters(chunk_model)`` that constructs
     and returns a sequence bound to the internal cropped LEAP model.
+    ``fbp_preview_slice`` retains only one requested global 2-D FBP slice for
+    diagnostics, avoiding the full-volume copy made by ``keep_fbp=True``.
     """
     try:
         import leapctype as leap
@@ -1755,6 +1895,16 @@ def reconstruct_leap_chunk(
     recon_chunk = chunk_model.allocate_volume()
     recon_chunk = chunk_model.FBP(proj_chunk, recon_chunk)
     fbp_recon = recon_chunk.copy() if keep_fbp else None
+    fbp_preview = None
+    if fbp_preview_slice is not None:
+        fbp_preview_slice = int(fbp_preview_slice)
+        if not slice_start <= fbp_preview_slice <= slice_end:
+            raise IndexError("fbp_preview_slice must be inside the unpadded chunk")
+        preview_local_index = fbp_preview_slice - expanded_start
+        fbp_preview = np.asarray(
+            recon_chunk[preview_local_index],
+            dtype=np.float32,
+        ).copy()
 
     if iterative_method is not None and int(num_iter) > 0:
         recon_chunk = run_leap_iterative_method(
@@ -1783,6 +1933,8 @@ def reconstruct_leap_chunk(
         row_range=row_range,
         model=chunk_model,
         fbp_recon=fbp_recon,
+        fbp_preview=fbp_preview,
+        fbp_preview_slice=fbp_preview_slice,
     )
 
 
@@ -1985,6 +2137,172 @@ def _valid_tiff_slice(path, expected_shape):
         return False
 
 
+def _valid_diagnostic_png(path):
+    path = Path(path)
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _reconstruction_difference_metrics(fbp, iterative, crop_bounds):
+    fbp = np.asarray(fbp, dtype=np.float32)
+    iterative = np.asarray(iterative, dtype=np.float32)
+
+    def summarize(first, second):
+        difference = np.asarray(second - first, dtype=np.float64)
+        finite = difference[np.isfinite(difference)]
+        if not finite.size:
+            return {"mae": None, "rmse": None, "p99_abs": None}
+        absolute = np.abs(finite)
+        return {
+            "mae": float(np.mean(absolute)),
+            "rmse": float(np.sqrt(np.mean(finite**2))),
+            "p99_abs": float(np.percentile(absolute, 99.0)),
+        }
+
+    y_start, y_stop, x_start, x_stop = crop_bounds
+    return {
+        "full": summarize(fbp, iterative),
+        "export_crop": summarize(
+            fbp[y_start:y_stop, x_start:x_stop],
+            iterative[y_start:y_stop, x_start:x_stop],
+        ),
+    }
+
+
+def _format_reconstruction_details(
+    *,
+    record,
+    metrics,
+    iterative_method,
+    num_iter,
+    filter_manifest,
+):
+    def metric_text(value):
+        return "n/a" if value is None else f"{value:.4g}"
+
+    method = (
+        "FBP only"
+        if iterative_method is None or int(num_iter) <= 0
+        else f"FBP -> {str(iterative_method).upper()} ({int(num_iter)} iterations)"
+    )
+    if filter_manifest is None:
+        filter_text = "filters=none"
+    else:
+        filter_names = ", ".join(
+            item["class"] for item in filter_manifest.get("filters", ())
+        )
+        filter_text = (
+            f"filters={filter_names or filter_manifest.get('sequence_class', 'sequence')}, "
+            f"beta={filter_manifest.get('beta')}"
+        )
+    full = metrics["full"]
+    cropped = metrics["export_crop"]
+    return (
+        f"{method}; {filter_text}; core=[{record['core_start']}, "
+        f"{record['core_stop']}), padding={record['pad_before']}/{record['pad_after']}\n"
+        f"difference full: MAE={metric_text(full['mae'])}, "
+        f"RMSE={metric_text(full['rmse'])}, P99={metric_text(full['p99_abs'])}; "
+        f"crop: MAE={metric_text(cropped['mae'])}, "
+        f"RMSE={metric_text(cropped['rmse'])}, "
+        f"P99={metric_text(cropped['p99_abs'])}"
+    )
+
+
+def _mean_absolute_slice_difference(first, second):
+    difference = np.asarray(second, dtype=np.float64) - np.asarray(
+        first,
+        dtype=np.float64,
+    )
+    finite = difference[np.isfinite(difference)]
+    return None if not finite.size else float(np.mean(np.abs(finite)))
+
+
+def _save_chunk_boundary_diagnostics(
+    *,
+    chunk_records,
+    slice_start,
+    slice_stop,
+    load_slice,
+    writer,
+):
+    """Save a screening metric for discontinuities at retained chunk boundaries."""
+    boundaries = []
+    for _left, right in pairwise(chunk_records):
+        boundary = int(right["keep_start"])
+        if boundary <= slice_start or boundary >= slice_stop:
+            continue
+        boundary_mae = _mean_absolute_slice_difference(
+            load_slice(boundary - 1),
+            load_slice(boundary),
+        )
+        neighboring_mae = []
+        if boundary - 2 >= slice_start:
+            neighboring_mae.append(
+                _mean_absolute_slice_difference(
+                    load_slice(boundary - 2),
+                    load_slice(boundary - 1),
+                )
+            )
+        if boundary + 1 < slice_stop:
+            neighboring_mae.append(
+                _mean_absolute_slice_difference(
+                    load_slice(boundary),
+                    load_slice(boundary + 1),
+                )
+            )
+        neighboring_mae = [value for value in neighboring_mae if value is not None]
+        baseline_mae = (
+            None if not neighboring_mae else float(np.median(neighboring_mae))
+        )
+        ratio = None
+        if (
+            boundary_mae is not None
+            and baseline_mae is not None
+            and baseline_mae > np.finfo(np.float32).eps
+        ):
+            ratio = float(boundary_mae / baseline_mae)
+        boundaries.append(
+            {
+                "slice_before": boundary - 1,
+                "slice_after": boundary,
+                "boundary_mae": boundary_mae,
+                "neighbor_baseline_mae": baseline_mae,
+                "boundary_to_neighbor_ratio": ratio,
+                "screening_warning": ratio is not None and ratio > 2.0,
+            }
+        )
+
+    payload = {
+        "description": (
+            "Mean absolute change across each chunk boundary relative to the "
+            "median change of adjacent within-chunk slice pairs. Ratios above "
+            "2 are screening warnings, not proof of a padding artifact."
+        ),
+        "boundaries": boundaries,
+    }
+    _atomic_json_write(payload, writer.directory / "chunk_boundary_continuity.json")
+
+    finite_records = [
+        record
+        for record in boundaries
+        if record["boundary_to_neighbor_ratio"] is not None
+    ]
+    if finite_records:
+        figure = writer._new_figure(figsize=(11, 5.5))
+        axis = figure.subplots()
+        x_values = [record["slice_after"] for record in finite_records]
+        ratios = [record["boundary_to_neighbor_ratio"] for record in finite_records]
+        axis.plot(x_values, ratios, marker="o", color="tab:blue")
+        axis.axhline(2.0, color="tab:red", linestyle="--", label="screening threshold")
+        axis.set(
+            xlabel="First global slice of next chunk",
+            ylabel="Boundary / neighboring MAE",
+            title="Chunk-boundary continuity screening",
+        )
+        axis.legend()
+        writer._save(figure, "chunk_boundary_continuity.png")
+    return payload
+
+
 def reconstruct_leap_volume(
     model,
     projections,
@@ -2005,6 +2323,8 @@ def reconstruct_leap_volume(
     manifest_path=None,
     manifest_metadata=None,
     progress=True,
+    diagnostics_dir=None,
+    diagnostic_percentiles=(0.5, 99.5),
     **iterative_kwargs,
 ):
     """Reconstruct a complete LEAP volume in restartable padded chunks.
@@ -2050,6 +2370,13 @@ def reconstruct_leap_volume(
         as input filenames or preprocessing settings.
     progress : bool
         Display a chunk-level tqdm progress bar.
+    diagnostics_dir : path-like, optional
+        When supplied, save one headless FBP/iterative/difference PNG for the
+        middle retained slice of every chunk. Only that 2-D FBP slice is copied.
+        Diagnostics are disabled by default. A resumed chunk is considered
+        complete only when both its TIFF outputs and diagnostic PNG are valid.
+    diagnostic_percentiles : tuple[float, float]
+        Robust shared display percentiles for FBP and iterative panels.
 
     Returns
     -------
@@ -2097,6 +2424,17 @@ def reconstruct_leap_volume(
             xy_crop[1], size_x, name="xy_crop[1]"
         )
 
+    diagnostics_path = None
+    diagnostic_writer = None
+    if diagnostics_dir is not None:
+        diagnostics_path = Path(diagnostics_dir) / "reconstruction"
+        diagnostic_writer = _TomographyDiagnosticWriter(
+            diagnostics_path,
+            projection_index=0,
+            sinogram_row=0,
+            percentiles=diagnostic_percentiles,
+        )
+
     output_shape = (
         slice_stop - slice_start,
         y_stop - y_start,
@@ -2110,6 +2448,7 @@ def reconstruct_leap_volume(
         core_stop = min(total_slices, core_start + chunk_size)
         keep_start = max(slice_start, core_start)
         keep_stop = min(slice_stop, core_stop)
+        preview_slice = (keep_start + keep_stop - 1) // 2
         chunk_records.append(
             {
                 "index": chunk_index,
@@ -2120,6 +2459,12 @@ def reconstruct_leap_volume(
                 "status": "pending",
                 "elapsed_seconds": None,
                 "error": None,
+                "diagnostic_file": (
+                    f"chunk_{chunk_index:04d}_z_{preview_slice:04d}.png"
+                    if diagnostic_writer is not None
+                    else None
+                ),
+                "diagnostic_metrics": None,
                 "files": [
                     f"{base_filename}_{index:04d}.tif"
                     for index in range(keep_start, keep_stop)
@@ -2217,11 +2562,28 @@ def reconstruct_leap_volume(
         manifest["status"] = "running"
         manifest["completed_at"] = None
         for record in chunk_records:
+            preview_slice = (record["keep_start"] + record["keep_stop"] - 1) // 2
+            record["diagnostic_file"] = (
+                f"chunk_{record['index']:04d}_z_{preview_slice:04d}.png"
+                if diagnostic_writer is not None
+                else None
+            )
+            record.setdefault("diagnostic_metrics", None)
             files_are_valid = all(
                 _valid_tiff_slice(output_path / filename, expected_slice_shape)
                 for filename in record["files"]
             )
-            if record.get("status") == "complete" and files_are_valid:
+            diagnostic_is_valid = (
+                diagnostic_writer is None
+                or _valid_diagnostic_png(
+                    diagnostics_path / record["diagnostic_file"]
+                )
+            )
+            if (
+                record.get("status") == "complete"
+                and files_are_valid
+                and diagnostic_is_valid
+            ):
                 skipped_chunks += 1
             else:
                 record["status"] = "pending"
@@ -2253,6 +2615,7 @@ def reconstruct_leap_volume(
             _atomic_json_write(manifest, progress_path)
 
         try:
+            preview_slice = (record["keep_start"] + record["keep_stop"] - 1) // 2
             chunk_result = reconstruct_leap_chunk(
                 model,
                 projections,
@@ -2264,6 +2627,9 @@ def reconstruct_leap_volume(
                 filters=filters,
                 preconditioner=preconditioner,
                 keep_fbp=False,
+                fbp_preview_slice=(
+                    preview_slice if diagnostic_writer is not None else None
+                ),
                 **iterative_kwargs,
             )
             local_start = record["keep_start"] - chunk_result.slice_start
@@ -2286,6 +2652,46 @@ def reconstruct_leap_volume(
                 raise RuntimeError(
                     f"Chunk {record['index']} produced shape {cropped_chunk.shape}; "
                     f"expected {expected_chunk_shape}"
+                )
+
+            if diagnostic_writer is not None:
+                if chunk_result.fbp_preview is None:
+                    raise RuntimeError("Chunk reconstruction did not return its FBP preview")
+                preview_core_index = preview_slice - chunk_result.slice_start
+                iterative_preview = np.asarray(
+                    chunk_result.recon_core[preview_core_index],
+                    dtype=np.float32,
+                )
+                crop_bounds = (y_start, y_stop, x_start, x_stop)
+                diagnostic_metrics = _reconstruction_difference_metrics(
+                    chunk_result.fbp_preview,
+                    iterative_preview,
+                    crop_bounds,
+                )
+                record["pad_before"] = chunk_result.pad_before
+                record["pad_after"] = chunk_result.pad_after
+                record["expanded_start"] = chunk_result.expanded_start
+                record["expanded_end"] = chunk_result.expanded_end
+                record["diagnostic_metrics"] = diagnostic_metrics
+                diagnostic_writer.comparison(
+                    chunk_result.fbp_preview,
+                    iterative_preview,
+                    record["diagnostic_file"],
+                    title=(
+                        f"Chunk {record['index']}: middle core slice "
+                        f"z={preview_slice}"
+                    ),
+                    details=_format_reconstruction_details(
+                        record=record,
+                        metrics=diagnostic_metrics,
+                        iterative_method=iterative_method,
+                        num_iter=num_iter,
+                        filter_manifest=filter_manifest,
+                    ),
+                    before_label="FBP",
+                    after_label="Iterative result",
+                    difference_label="Iterative - FBP",
+                    crop_bounds=crop_bounds,
                 )
 
             if export_tiff:
@@ -2331,6 +2737,28 @@ def reconstruct_leap_volume(
         manifest["completed_at"] = _utc_timestamp() if complete else None
         _atomic_json_write(manifest, progress_path)
 
+    if complete and diagnostic_writer is not None:
+        if export_tiff:
+            def load_diagnostic_slice(index):
+                return tifffile.imread(
+                    output_path / f"{base_filename}_{int(index):04d}.tif"
+                )
+        else:
+            def load_diagnostic_slice(index):
+                return volume[int(index) - slice_start]
+
+        boundary_diagnostics = _save_chunk_boundary_diagnostics(
+            chunk_records=chunk_records,
+            slice_start=slice_start,
+            slice_stop=slice_stop,
+            load_slice=load_diagnostic_slice,
+            writer=diagnostic_writer,
+        )
+        if manifest is not None:
+            manifest["boundary_diagnostics"] = boundary_diagnostics
+            manifest["updated_at"] = _utc_timestamp()
+            _atomic_json_write(manifest, progress_path)
+
     return LeapVolumeResult(
         output_dir=output_path,
         manifest_path=progress_path,
@@ -2343,6 +2771,7 @@ def reconstruct_leap_volume(
         elapsed_seconds=elapsed_seconds,
         complete=complete,
         volume=volume,
+        diagnostics_dir=diagnostics_path,
     )
 
 
