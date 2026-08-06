@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any
 
 import imageio.v2 as imageio
 import numpy as np
@@ -123,6 +123,7 @@ def import_tiff_stack(
     metadata_fields=None,
     print_preview=False,
     require_confirm=False,
+    show_progress=True,
 ):
     """
     Generic TIFF stack importer for projections/white fields/backgrounds.
@@ -160,6 +161,8 @@ def import_tiff_stack(
         Print selected file path info, stack shape, and size before loading.
     require_confirm : bool
         If True, asks user to confirm before loading.
+    show_progress : bool
+        Display the TIFF-loading tqdm progress bar. Defaults to True.
 
     Returns
     -------
@@ -260,7 +263,11 @@ def import_tiff_stack(
         results_iter = executor.map(_process_one, file_iter)
 
     try:
-        for i, binned, tags in tqdm(results_iter, total=num_files):
+        for i, binned, tags in tqdm(
+            results_iter,
+            total=num_files,
+            disable=not show_progress,
+        ):
             stack[i, :, :] = binned.astype(dtype, copy=False)
 
             if include_tags:
@@ -298,9 +305,9 @@ STRUCTURAL_TAGS = {
 
 def save_tiff(
     image: np.ndarray,
-    filename: Union[str, Path],
+    filename: str | Path,
     *,
-    tif_tags: Dict[str, Any] | None = None,
+    tif_tags: dict[str, Any] | None = None,
     create_dir: bool = True,
     overwrite: bool = True,
 ) -> Path:
@@ -411,7 +418,7 @@ def save_reconstructed_slices(recon, output_dir, base_filename="recon", save_con
     print(f'Example of the full path to the first saved file: {example_output_file}')
 
     if save_confirm:
-        confirm = input(f"Do you want to proceed with saving the reconstructed slices? (y/n): ")
+        confirm = input("Do you want to proceed with saving the reconstructed slices? (y/n): ")
         if confirm.lower() != 'y':
             print("Export canceled.")
             return

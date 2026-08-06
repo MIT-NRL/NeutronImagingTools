@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -282,3 +283,36 @@ def test_prepare_tomography_data_exports_headless_diagnostics(
     assert diagnostics["projection_index"] == 1
     assert diagnostics["sinogram_row"] == 8
     assert diagnostics["normalized_residual_check"]["changed_fraction"] == 0.0
+
+
+def test_tomography_loader_forwards_progress_setting(monkeypatch):
+    calls = []
+
+    def fake_import_tiff_stack(**kwargs):
+        calls.append(kwargs)
+        stack = np.ones((2, 3, 4), dtype=np.uint16)
+        if kwargs["include_tags"]:
+            metadata = {
+                "files": [Path("projection_0000.tif")],
+                "angle": np.array([0.0, 1.0]),
+                "tif_tags": [{}],
+            }
+        else:
+            metadata = {}
+        return stack, metadata
+
+    monkeypatch.setattr(
+        reconstruction,
+        "import_tiff_stack",
+        fake_import_tiff_stack,
+    )
+
+    reconstruction.load_tomography_inputs(
+        {
+            "data_dir": ".",
+            "show_progress": False,
+        }
+    )
+
+    assert len(calls) == 3
+    assert all(call["show_progress"] is False for call in calls)

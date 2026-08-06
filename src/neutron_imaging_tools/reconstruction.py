@@ -307,6 +307,7 @@ def load_tomography_inputs(config, *, ncore=None):
     dtype = np.dtype(config.get("dtype", "uint16"))
     file_workers = config.get("file_workers", 1)
     use_fast_binning = config.get("use_fast_binning", True)
+    show_progress = config.get("show_progress", True)
     metadata_fields = config.get(
         "metadata_fields",
         {
@@ -331,6 +332,7 @@ def load_tomography_inputs(config, *, ncore=None):
         use_fast_binning=use_fast_binning,
         ncore=ncore,
         file_workers=file_workers,
+        show_progress=show_progress,
     )
 
     white_field, white_metadata = import_tiff_stack(
@@ -348,6 +350,7 @@ def load_tomography_inputs(config, *, ncore=None):
         use_fast_binning=use_fast_binning,
         ncore=ncore,
         file_workers=file_workers,
+        show_progress=show_progress,
     )
 
     dark_field, dark_metadata = import_tiff_stack(
@@ -365,6 +368,7 @@ def load_tomography_inputs(config, *, ncore=None):
         use_fast_binning=use_fast_binning,
         ncore=ncore,
         file_workers=file_workers,
+        show_progress=show_progress,
     )
 
     num_proj = projections.shape[0]

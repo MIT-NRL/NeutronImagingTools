@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 - 2026-08-05
+
+- Added an optional TIFF-loading progress switch and forwarded it through the
+  tomography loader so noninteractive cluster jobs can suppress tqdm output
+  while retaining ordinary status messages.
+
 ## 0.2.4 - 2026-08-05
 
 - Added optional center-corrected/no-tilt versus tilt-corrected LEAP geometry
