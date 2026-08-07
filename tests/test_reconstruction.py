@@ -283,5 +283,60 @@ class LeapFilterFactoryTests(unittest.TestCase):
             )
 
 
+class PreprocessedTomographyCacheTests(unittest.TestCase):
+    def test_cache_round_trip_is_memory_mapped_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "prepared.npy"
+            data = reconstruction.TomographyData(
+                projections=np.arange(24, dtype=np.float64).reshape(2, 3, 4),
+                angles=np.array([0.0, 180.0], dtype=np.float32),
+                tif_tags={"65040": "pixel size: 0.1"},
+                white_shift=(1.5, -2.0),
+            )
+            metadata = {"inputs": {"scan": "example"}, "stripe": {"snr": 1.5}}
+
+            written = reconstruction.save_preprocessed_tomography_cache(
+                data,
+                cache_path,
+                metadata=metadata,
+            )
+            loaded = reconstruction.load_preprocessed_tomography_cache(
+                cache_path,
+                metadata=metadata,
+            )
+
+            self.assertEqual(written, cache_path)
+            self.assertIsInstance(loaded.projections, np.memmap)
+            self.assertEqual(loaded.projections.dtype, np.float32)
+            np.testing.assert_array_equal(loaded.projections, data.projections)
+            np.testing.assert_array_equal(loaded.angles, data.angles)
+            self.assertEqual(loaded.white_shift, (1.5, -2.0))
+            self.assertEqual(loaded.tif_tags["65040"], "pixel size: 0.1")
+
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                reconstruction.load_preprocessed_tomography_cache(
+                    cache_path,
+                    metadata={"inputs": {"scan": "different"}},
+                )
+
+    def test_input_signature_tracks_selected_file_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            for filename in ("StackTomo000.tif", "StackTomo001.tif", "WhiteField.tif"):
+                (data_dir / filename).write_bytes(b"test")
+            config = {
+                "data_dir": data_dir,
+                "projection_pattern": "StackTomo*.tif",
+                "white_pattern": "WhiteField*.tif",
+                "dark_pattern": "DarkField*.tif",
+                "skip_files": 2,
+            }
+            signature = reconstruction.tomography_input_signature(config)
+
+            self.assertEqual(len(signature["files"]["projections"]), 1)
+            self.assertEqual(len(signature["files"]["white_fields"]), 1)
+            self.assertEqual(signature["files"]["dark_fields"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

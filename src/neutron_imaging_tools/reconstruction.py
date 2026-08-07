@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import imageio.v2 as imageio
 import numpy as np
@@ -1146,6 +1148,7 @@ def preprocess_for_reconstruction(
         if writer is not None:
             y_start, x_start, y_stop, x_stop = scaled_roi
             before_dose_projection = data.projections[projection_index].copy()
+            before_dose_sinogram = data.projections[:, sinogram_row, :].copy()
             before_dose_background = _sample_finite_values(
                 data.projections[:, y_start:y_stop, x_start:x_stop]
             )
@@ -1176,6 +1179,18 @@ def preprocess_for_reconstruction(
                 background_samples=(
                     before_dose_background,
                     after_dose_background,
+                ),
+            )
+            writer.comparison(
+                before_dose_sinogram,
+                data.projections[:, sinogram_row, :],
+                "05_dose_normalization_sinogram.png",
+                title=f"Sinogram row {sinogram_row}: dose normalization",
+                background_samples=(
+                    _sample_finite_values(before_dose_sinogram[:, x_start:x_stop]),
+                    _sample_finite_values(
+                        data.projections[:, sinogram_row, x_start:x_stop]
+                    ),
                 ),
             )
             writer.dose_summary(before_dose_signal, after_dose_signal)
@@ -1970,10 +1985,16 @@ def save_reconstruction_chunk(
 
 
 _LEAP_VOLUME_MANIFEST_SCHEMA = 1
+_PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA = 1
 
 
 def _utc_timestamp():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _format_elapsed_time(seconds):
+    """Format a non-negative duration for human-readable progress messages."""
+    return str(timedelta(seconds=max(0, round(float(seconds)))))
 
 
 def _manifest_value(value):
@@ -1999,6 +2020,205 @@ def _manifest_value(value):
             "sha256": hashlib.sha256(contiguous.view(np.uint8)).hexdigest(),
         }
     return repr(value)
+
+
+def tomography_input_signature(config):
+    """Return a cheap, stable identity for the TIFF inputs selected by *config*.
+
+    The signature contains the effective loader options plus each selected file's
+    absolute path, size, and modification time.  It deliberately does not hash
+    image contents, which would make checking a large cache as expensive as
+    reading the dataset itself.
+    """
+    data_dir = Path(config["data_dir"])
+    stack_options = (
+        ("projections", "projection_pattern", "skip_files", "max_files"),
+        ("white_fields", "white_pattern", "white_skip_files", "white_max_files"),
+        ("dark_fields", "dark_pattern", "dark_skip_files", "dark_max_files"),
+    )
+    default_patterns = {
+        "projection_pattern": "StackTomo*.tif",
+        "white_pattern": "WhiteField*.tif",
+        "dark_pattern": "DarkField*.tif",
+    }
+    selected_files = {}
+    for name, pattern_key, skip_key, max_key in stack_options:
+        skip = int(config.get(skip_key, 1))
+        if skip < 1:
+            raise ValueError(f"{skip_key} must be >= 1")
+        paths = sorted(data_dir.glob(config.get(pattern_key, default_patterns[pattern_key])))
+        paths = paths[::skip]
+        max_files = config.get(max_key)
+        if max_files is not None:
+            paths = paths[: int(max_files)]
+        entries = []
+        for path in paths:
+            stat = path.stat()
+            entries.append(
+                {
+                    "path": str(path.resolve()),
+                    "size": int(stat.st_size),
+                    "mtime_ns": int(stat.st_mtime_ns),
+                }
+            )
+        selected_files[name] = entries
+
+    loader_options = {
+        key: config.get(key)
+        for key in (
+            "data_dir",
+            "projection_pattern",
+            "white_pattern",
+            "dark_pattern",
+            "crop",
+            "binning",
+            "skip_files",
+            "max_files",
+            "white_skip_files",
+            "white_max_files",
+            "dark_skip_files",
+            "dark_max_files",
+            "dtype",
+            "use_fast_binning",
+        )
+        if key in config
+    }
+    return {"loader_options": _manifest_value(loader_options), "files": selected_files}
+
+
+def _preprocessed_cache_paths(cache_path):
+    cache_path = Path(cache_path)
+    if cache_path.suffix != ".npy":
+        raise ValueError("cache_path must end in '.npy'")
+    return (
+        cache_path,
+        Path(f"{cache_path}.angles.npy"),
+        Path(f"{cache_path}.json"),
+    )
+
+
+def _cache_configuration_hash(metadata, cache_dtype):
+    configuration = {
+        "metadata": _manifest_value(metadata or {}),
+        "cache_dtype": str(np.dtype(cache_dtype)),
+    }
+    encoded = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
+    return configuration, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def load_preprocessed_tomography_cache(cache_path, *, metadata=None, cache_dtype=np.float32):
+    """Load a validated, memory-mapped preprocessed projection cache.
+
+    ``metadata`` must describe both the raw inputs and every setting that can
+    affect preprocessing.  A missing cache returns ``None``.  A partial or
+    incompatible cache raises instead of silently reconstructing with stale
+    projections.
+    """
+    projections_path, angles_path, manifest_path = _preprocessed_cache_paths(cache_path)
+    paths = (projections_path, angles_path, manifest_path)
+    existing = [path.exists() for path in paths]
+    if not any(existing):
+        return None
+    if not all(existing):
+        raise RuntimeError(
+            "Preprocessed tomography cache is incomplete; remove its partial files "
+            "or choose a new cache path."
+        )
+
+    with manifest_path.open("r", encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if manifest.get("schema_version") != _PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA:
+        raise ValueError("Unsupported preprocessed tomography cache schema")
+    configuration, expected_hash = _cache_configuration_hash(metadata, cache_dtype)
+    if manifest.get("configuration_hash") != expected_hash:
+        raise ValueError(
+            "Preprocessed tomography cache does not match the selected inputs or "
+            "preprocessing settings. Use a new cache path or overwrite the cache."
+        )
+
+    projections = np.load(projections_path, mmap_mode="r")
+    angles = np.load(angles_path, mmap_mode="r")
+    expected_shape = tuple(manifest.get("projection_shape", ()))
+    if tuple(projections.shape) != expected_shape or str(projections.dtype) != manifest.get("projection_dtype"):
+        raise RuntimeError("Preprocessed tomography cache projection array failed validation")
+    if str(projections.dtype) != str(np.dtype(cache_dtype)):
+        raise RuntimeError("Preprocessed tomography cache dtype failed validation")
+    if tuple(angles.shape) != tuple(manifest.get("angles_shape", ())):
+        raise RuntimeError("Preprocessed tomography cache angle array failed validation")
+
+    return TomographyData(
+        projections=projections,
+        angles=angles,
+        tif_tags=manifest.get("tif_tags"),
+        white_shift=tuple(manifest["white_shift"]) if manifest.get("white_shift") else None,
+        metadata={"preprocessed_cache": str(projections_path), "configuration": configuration},
+    )
+
+
+def save_preprocessed_tomography_cache(
+    data,
+    cache_path,
+    *,
+    metadata=None,
+    cache_dtype=np.float32,
+    overwrite=False,
+):
+    """Atomically save final attenuation projections for fast reconstruction resume.
+
+    The cache consists of a float32 ``.npy`` projection stack, a small angles
+    array, and a JSON compatibility manifest.  The manifest is written last,
+    so an interrupted save can never be mistaken for a completed cache.
+    """
+    projections_path, angles_path, manifest_path = _preprocessed_cache_paths(cache_path)
+    paths = (projections_path, angles_path, manifest_path)
+    if any(path.exists() for path in paths) and not overwrite:
+        raise FileExistsError(
+            "Preprocessed tomography cache already exists. Set overwrite=True to replace it."
+        )
+    # Invalidate an old manifest before replacing any data file. This ensures
+    # that a preempted overwrite is always detected as incomplete on resume.
+    if overwrite:
+        manifest_path.unlink(missing_ok=True)
+    projections_path.parent.mkdir(parents=True, exist_ok=True)
+    configuration, configuration_hash = _cache_configuration_hash(metadata, cache_dtype)
+    projections = np.ascontiguousarray(data.projections, dtype=cache_dtype)
+    angles = np.ascontiguousarray(
+        np.asarray(data.angles if data.angles is not None else [], dtype=np.float32)
+    )
+    if angles.ndim != 1 or angles.size != projections.shape[0]:
+        raise ValueError("data.angles must contain one angle per projection")
+
+    token = uuid4().hex
+    temporary_paths = [
+        projections_path.with_name(f".{projections_path.name}.{token}.partial.npy"),
+        angles_path.with_name(f".{angles_path.name}.{token}.partial.npy"),
+        manifest_path.with_name(f".{manifest_path.name}.{token}.partial"),
+    ]
+    try:
+        np.save(temporary_paths[0], projections)
+        np.save(temporary_paths[1], angles)
+        manifest = {
+            "schema_version": _PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA,
+            "created_at": _utc_timestamp(),
+            "configuration": configuration,
+            "configuration_hash": configuration_hash,
+            "projection_shape": list(projections.shape),
+            "projection_dtype": str(projections.dtype),
+            "angles_shape": list(angles.shape),
+            "tif_tags": _manifest_value(data.tif_tags),
+            "white_shift": _manifest_value(data.white_shift),
+        }
+        with temporary_paths[2].open("w", encoding="utf-8") as stream:
+            json.dump(manifest, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(temporary_paths[0], projections_path)
+        os.replace(temporary_paths[1], angles_path)
+        os.replace(temporary_paths[2], manifest_path)
+    finally:
+        for temporary_path in temporary_paths:
+            if temporary_path.exists():
+                temporary_path.unlink()
+    return projections_path
 
 
 def _leap_model_manifest(model):
@@ -2720,6 +2940,42 @@ def reconstruct_leap_volume(
                 ) + record["elapsed_seconds"]
                 manifest["updated_at"] = _utc_timestamp()
                 _atomic_json_write(manifest, progress_path)
+
+            completed_chunks_now = sum(
+                item.get("status") == "complete" for item in chunk_records
+            )
+            remaining_chunks = len(chunk_records) - completed_chunks_now
+            invocation_elapsed = time.perf_counter() - start_time
+            reconstructed_this_invocation = completed_chunks_now - skipped_chunks
+            average_chunk_seconds = (
+                invocation_elapsed / reconstructed_this_invocation
+                if reconstructed_this_invocation > 0
+                else 0.0
+            )
+            remaining_seconds = average_chunk_seconds * remaining_chunks
+            print(
+                "Reconstruction progress: "
+                f"{completed_chunks_now}/{len(chunk_records)} chunks complete "
+                f"({remaining_chunks} remaining); z=[{record['keep_start']}, "
+                f"{record['keep_stop']})",
+                flush=True,
+            )
+            print(
+                "Timing: "
+                f"last chunk {_format_elapsed_time(record['elapsed_seconds'])}; "
+                f"utilized {_format_elapsed_time(invocation_elapsed)}; "
+                f"average/chunk {_format_elapsed_time(average_chunk_seconds)}; "
+                f"estimated remaining {_format_elapsed_time(remaining_seconds)}",
+                flush=True,
+            )
+            if remaining_chunks:
+                estimated_finish = datetime.now(timezone.utc) + timedelta(
+                    seconds=remaining_seconds
+                )
+                print(
+                    f"Estimated finish (UTC): {estimated_finish.isoformat()}",
+                    flush=True,
+                )
         except BaseException as exc:
             record["status"] = "failed"
             record["elapsed_seconds"] = time.perf_counter() - chunk_started
@@ -2876,6 +3132,7 @@ __all__ = [
     "filter_tomography_gammas",
     "filter_tomography_outliers",
     "linearize_projections",
+    "load_preprocessed_tomography_cache",
     "load_reconstruction_config",
     "load_test_images",
     "load_tomography_inputs",
@@ -2898,8 +3155,10 @@ __all__ = [
     "save_reconstructed_slices",
     "save_reconstruction_chunk",
     "save_reconstruction_config",
+    "save_preprocessed_tomography_cache",
     "scale_points_yx",
     "scale_roi_yx",
     "slice_from_pair",
     "summarize_angles",
+    "tomography_input_signature",
 ]
