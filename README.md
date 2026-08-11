@@ -68,6 +68,40 @@ result = nit.reconstruction.reconstruct_leap_volume(
 
 ## Installation
 
+### Conda
+
+Install the core package from the `seanfayfar` channel. The remaining runtime
+dependencies are resolved from conda-forge:
+
+```bash
+conda install -c seanfayfar -c conda-forge neutron-imaging-tools
+```
+
+OpenCV and TomoPy are optional backends. Install either one only when its
+features are needed:
+
+```bash
+# Faster 3x3 and 5x5 median filtering via backend="opencv".
+conda install -c conda-forge opencv
+
+# Tomography preprocessing, stripe removal, and legacy TomoPy filtering.
+conda install -c conda-forge tomopy
+```
+
+To install the core package and both optional Conda backends in one command:
+
+```bash
+conda install -c seanfayfar -c conda-forge neutron-imaging-tools opencv tomopy
+```
+
+LEAP is also optional. Its `leapctype` Python binding includes native C/C++ or
+CUDA components, so install it separately using the
+[upstream LEAP instructions](https://leapct.readthedocs.io/en/latest/install.html).
+LEAP-dependent functions raise an `ImportError` with this guidance when it is
+not available.
+
+### pip
+
 Install the latest release directly from GitHub:
 
 ```bash
@@ -87,4 +121,5 @@ repository root:
 python -m pip install -e .
 ```
 
-Core dependencies are declared in `pyproject.toml`. OpenCV and TomoPy are optional integrations for accelerated filtering and reconstruction-specific operations.
+Core dependencies are declared in `pyproject.toml`. OpenCV, TomoPy, and LEAP
+are optional integrations.

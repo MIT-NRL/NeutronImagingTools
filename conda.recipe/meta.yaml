@@ -1,0 +1,45 @@
+{% set name = "neutron-imaging-tools" %}
+{% set version = "0.2.5" %}
+
+package:
+  name: {{ name }}
+  version: {{ version }}
+
+source:
+  path: ..
+
+build:
+  noarch: python
+  number: 0
+  script: "{{ PYTHON }} -m pip install . --no-deps --no-build-isolation"
+
+requirements:
+  host:
+    - python >=3.10
+    - pip
+    - setuptools >=68
+    - wheel
+  run:
+    - python >=3.10
+    - imageio
+    - lmfit
+    - matplotlib
+    - numpy
+    - scikit-image
+    - scipy
+    - tifffile
+    - tqdm
+
+test:
+  imports:
+    - neutron_imaging_tools
+
+about:
+  home: https://github.com/MIT-NRL/NeutronImagingTools
+  summary: Utilities for neutron radiography and tomography workflows.
+  license: BSD-3-Clause
+  license_file: LICENSE
+
+extra:
+  recipe-maintainers:
+    - seanfayfar

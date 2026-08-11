@@ -1030,11 +1030,17 @@ def normalize_white_dark(
 
 
 def normalize_beam_roi(data, roi, *, binning=(1, 1), roi_is_binned=False, ncore=None):
-    """Normalize projection intensity fluctuations using a TomoPy ROI."""
+    """Normalize projection intensity fluctuations using a TomoPy ROI.
+
+    Requires the optional ``tomopy`` Conda package.
+    """
     try:
         import tomopy as tp
     except ImportError as exc:
-        raise ImportError("normalize_beam_roi requires tomopy to be installed") from exc
+        raise ImportError(
+            "normalize_beam_roi requires tomopy. Install it with "
+            "'conda install -c conda-forge tomopy'."
+        ) from exc
 
     scaled_roi = list(roi) if roi_is_binned else scale_roi_yx(roi, binning)
     projections = tp.normalize_roi(data.projections, roi=scaled_roi, ncore=ncore)
@@ -1052,11 +1058,17 @@ def remove_tomography_stripes(
     sizes_are_binned=False,
     **kwargs,
 ):
-    """Apply TomoPy ``remove_all_stripe`` with optional binning-scaled window sizes."""
+    """Apply TomoPy ``remove_all_stripe`` with optional binning-scaled window sizes.
+
+    Requires the optional ``tomopy`` Conda package.
+    """
     try:
         import tomopy as tp
     except ImportError as exc:
-        raise ImportError("remove_tomography_stripes requires tomopy to be installed") from exc
+        raise ImportError(
+            "remove_tomography_stripes requires tomopy. Install it with "
+            "'conda install -c conda-forge tomopy'."
+        ) from exc
 
     _, xbin = tuple(binning)
     if not sizes_are_binned:
@@ -1074,11 +1086,17 @@ def remove_tomography_stripes(
 
 
 def linearize_projections(projections, *, ncore=None):
-    """Convert transmission projections to attenuation projections with TomoPy."""
+    """Convert transmission projections to attenuation projections with TomoPy.
+
+    Requires the optional ``tomopy`` Conda package.
+    """
     try:
         import tomopy as tp
     except ImportError as exc:
-        raise ImportError("linearize_projections requires tomopy to be installed") from exc
+        raise ImportError(
+            "linearize_projections requires tomopy. Install it with "
+            "'conda install -c conda-forge tomopy'."
+        ) from exc
     return tp.minus_log(projections, ncore=ncore)
 
 
@@ -1545,11 +1563,17 @@ def create_leap_model(
     center_col=None,
     conebeam_kwargs=None,
 ):
-    """Create a LEAP tomographic model from projection shape and angles."""
+    """Create a LEAP tomographic model from projection shape and angles.
+
+    Requires the optional LEAP ``leapctype`` binding.
+    """
     try:
         import leapctype as leap
     except ImportError as exc:
-        raise ImportError("create_leap_model requires leapctype to be installed") from exc
+        raise ImportError(
+            "create_leap_model requires the optional LEAP 'leapctype' binding. "
+            "Install LEAP using https://leapct.readthedocs.io/en/latest/install.html."
+        ) from exc
 
     num_angles, num_rows, num_cols = projections.shape
     center_row = 0.5 * (num_rows - 1) if center_row is None else center_row
@@ -1867,11 +1891,15 @@ def reconstruct_leap_chunk(
     and returns a sequence bound to the internal cropped LEAP model.
     ``fbp_preview_slice`` retains only one requested global 2-D FBP slice for
     diagnostics, avoiding the full-volume copy made by ``keep_fbp=True``.
+    Requires the optional LEAP ``leapctype`` binding.
     """
     try:
         import leapctype as leap
     except ImportError as exc:
-        raise ImportError("reconstruct_leap_chunk requires leapctype to be installed") from exc
+        raise ImportError(
+            "reconstruct_leap_chunk requires the optional LEAP 'leapctype' binding. "
+            "Install LEAP using https://leapct.readthedocs.io/en/latest/install.html."
+        ) from exc
 
     z = model.z_samples()
     total_slices = z.size
