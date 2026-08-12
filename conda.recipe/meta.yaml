@@ -1,5 +1,6 @@
-{% set name = "neutron-imaging-tools" %}
-{% set version = "0.2.5" %}
+{% set project = load_file_data("pyproject.toml") %}
+{% set name = project["project"]["name"] %}
+{% set version = project["project"]["version"] %}
 
 package:
   name: {{ name }}
