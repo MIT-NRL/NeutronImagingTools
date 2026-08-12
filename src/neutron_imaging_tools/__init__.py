@@ -1,5 +1,12 @@
 """Neutron imaging utilities."""
 
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("neutron-imaging-tools")
+except PackageNotFoundError:
+    __version__ = "unknown"
+
 from . import (
     alignment,
     dark_field,
@@ -27,6 +34,7 @@ from .plotting import plot_image, plot_image_comparison_row
 from .radiography import import_radiography_tiff_groups, process_radiography_groups
 
 __all__ = [
+    "__version__",
     "alignment",
     "dark_field",
     "filtering",
