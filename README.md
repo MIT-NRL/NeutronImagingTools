@@ -4,6 +4,15 @@ NeutronImagingTools is a Python package for neutron radiography and tomography w
 
 The project is organized as small public modules so individual tools can be used independently or composed into complete radiography and tomography pipelines. Optional integrations provide accelerated filtering and reconstruction features when their external packages are available.
 
+## Checkpoint and cluster workflows
+
+[The workflow guide](docs/workflows.md) covers versioned JSON recipes, lossless
+Zarr v3 stages, advanced preprocessing and center/roll estimation, resumable LEAP
+slabs, and local/Slurm execution. Install optional support with
+`pip install -e '.[workflow,advanced]'`. Radiography normalization can omit dark
+fields; the tomography runner requires them. MAD adaptive remains the default
+merge. TomoCuPy volume execution is not enabled yet.
+
 ## Package structure
 
 ```text

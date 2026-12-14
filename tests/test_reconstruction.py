@@ -2,10 +2,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import tifffile
 
 from neutron_imaging_tools import reconstruction
 from neutron_imaging_tools.reconstruction import (
@@ -38,6 +40,10 @@ class FakeLeapModel:
     def copy_parameters(self, other):
         self._num_z = other._num_z
         self._offset_z = other._offset_z
+        self.converted = other.converted
+
+    def get_geometry(self):
+        return "MODULAR" if self.converted else "PARALLEL"
 
     def set_numZ(self, num_z):
         self._num_z = int(num_z)
@@ -212,6 +218,42 @@ class LeapFilterFactoryTests(unittest.TestCase):
         np.testing.assert_array_equal(result.fbp_preview, 1.0)
         np.testing.assert_array_equal(result.recon, 3.0)
 
+    def test_chunk_reports_iteration_progress_without_restarting_the_solver(self):
+        leap = SimpleNamespace()
+        events = []
+        requested = []
+        finished = []
+        cancel = Event()
+
+        class IterativeModel(FakeLeapModel):
+            def RWLS(self, projections, reconstruction, num_iter, filters, **_):
+                requested.append(num_iter)
+                for step in range(1, num_iter + 1):
+                    leap.print(f"RWLS iteration {step} of {num_iter}")
+                    finished.append(step)
+                    reconstruction += step
+                return reconstruction
+
+        def progress(fraction, text):
+            events.append((fraction, text))
+            if text == "LEAP RWLS iteration 2/3":
+                cancel.set()
+
+        leap.tomographicModels = IterativeModel
+        with patch.dict(sys.modules, {"leapctype": leap}), self.assertRaisesRegex(
+            InterruptedError, "Reconstruction canceled"
+        ):
+            reconstruct_leap_chunk(
+                IterativeModel(), np.zeros((5, 7, 4), dtype=np.float32), slice_start=2,
+                chunk_size=1, pad_each=1, iterative_method="RWLS", num_iter=3,
+                progress=progress, cancel_event=cancel,
+            )
+        self.assertEqual(requested, [3])
+        self.assertEqual(finished, [1])
+        self.assertEqual(events[0], (0.0, "Preparing LEAP reconstruction slab"))
+        self.assertEqual(events[-1][1], "LEAP RWLS iteration 2/3")
+        self.assertFalse(hasattr(leap, "print"))
+
     def test_prebuilt_filter_bound_to_different_model_is_rejected(self):
         active_model = FakeLeapModel()
         other_model = FakeLeapModel()
@@ -336,6 +378,60 @@ class PreprocessedTomographyCacheTests(unittest.TestCase):
             self.assertEqual(len(signature["files"]["projections"]), 1)
             self.assertEqual(len(signature["files"]["white_fields"]), 1)
             self.assertEqual(signature["files"]["dark_fields"], [])
+
+    def test_cache_rejects_same_shape_modified_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prepared.npy"
+            data = reconstruction.TomographyData(projections=np.ones((3, 4, 5), np.float32), angles=np.array([0, 60, 120]))
+            reconstruction.save_preprocessed_tomography_cache(data, path)
+            array = np.load(path, mmap_mode="r+")
+            array[0, 0, 0] = 2
+            array.flush()
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                reconstruction.load_preprocessed_tomography_cache(path)
+
+    def test_raw_signature_detects_same_stat_content_replacement(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "StackTomo000.tif"
+            path.write_bytes(b"first")
+            before = path.stat()
+            signature = reconstruction.tomography_input_signature({"data_dir": directory})
+            path.write_bytes(b"other")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            replacement = reconstruction.tomography_input_signature({"data_dir": directory})
+            self.assertNotEqual(signature, replacement)
+
+
+class LegacyTomographyAngleTests(unittest.TestCase):
+    def test_combined_motor_description_does_not_parse_last_unrelated_float(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i in range(6):
+                tifffile.imwrite(root / f"StackTomo{i:03d}.tif", np.ones((4, 6), np.uint16),
+                    description=f"SampleTheta1_VAL={i*30}; SampleTheta2_RVAL={i*20+.1}; DetectorPixelSize=50")
+            for name in ("WhiteField.tif", "DarkField.tif"):
+                tifffile.imwrite(root / name, np.ones((4, 6), np.uint16))
+            config = {"data_dir": root, "skip_files": 2, "show_progress": False}
+            data = reconstruction.load_tomography_inputs(config)
+            np.testing.assert_allclose(data.angles, [0, 60, 120])
+            config.update(angle_key="SampleTheta2_RVAL", angle_scale=2, angle_offset_deg=-3)
+            selected = reconstruction.load_tomography_inputs(config)
+            np.testing.assert_allclose(selected.angles, [-2.8, 77.2, 157.2], atol=1e-5)
+            config["angles_deg"] = [0, 30, 60, 90, 120, 150]
+            manual = reconstruction.load_tomography_inputs(config)
+            np.testing.assert_allclose(manual.angles, [-3, 117, 237])
+            config.pop("angles_deg")
+            config["angle_key"] = "SampleTheta2_VAL"
+            with self.assertRaisesRegex(ValueError, "recognized angle"):
+                reconstruction.load_tomography_inputs(config)
+
+    def test_default_metadata_reader_uses_motor_label_before_unrelated_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tifffile.imwrite(Path(directory) / "StackTomo000.tif", np.ones((4, 6), np.uint16),
+                description="SampleTheta1_VAL=17.2; DetectorPixelSize=50")
+            metadata = reconstruction.read_tiff_metadata(directory, show_progress=False)
+            np.testing.assert_allclose(metadata["angle"], [17.2])
 
 
 if __name__ == "__main__":

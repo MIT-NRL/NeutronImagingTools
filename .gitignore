@@ -22,3 +22,7 @@ dist/
 .DS_Store
 .vscode/
 .idea/
+
+# Local scientific runs and optional generated artifacts
+/runs/
+/artifacts/

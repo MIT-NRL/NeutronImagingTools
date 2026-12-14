@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -20,6 +21,7 @@ import numpy as np
 import tifffile
 from tqdm import tqdm
 
+from ._leap_progress import report_iterations
 from .alignment import FlatShiftMinSmoothedFromCoordinates, shift_image
 from .filtering import remove_outliers
 from .io import (
@@ -29,8 +31,23 @@ from .io import (
     save_reconstructed_slices,
 )
 from .merging import combine_images
-from .normalization import normalize
+from .normalization import normalize_for_processing
 from .utils import bin_2d_array_fast
+
+
+def tomopy_center_parameter(center_col, detector_width, method):
+    """Convert a zero-based detector pixel-center coordinate to TomoPy input.
+
+    Gridrec uses the index of the pixel center. TomoPy's native ray-driven
+    FBP/SIRT kernels measure distance from the detector's outer pixel edge.
+    """
+    center = (detector_width - 1) / 2 if center_col is None else float(center_col)
+    algorithm = method.lower()
+    if algorithm == "gridrec":
+        return center
+    if algorithm in {"fbp", "sirt"}:
+        return center + 0.5
+    raise ValueError(f"Unsupported TomoPy center convention for {method!r}")
 
 
 @dataclass
@@ -261,6 +278,7 @@ def read_tiff_metadata(
     if not files:
         raise FileNotFoundError(f"No files found in '{data_dir}' matching pattern '{file_pattern}'")
 
+    explicit_rotation_fields = metadata_fields is None
     if metadata_fields is None:
         metadata_fields = {
             "angle": ["angle", "rotation", "theta"],
@@ -290,6 +308,9 @@ def read_tiff_metadata(
         for field, tag_key in file_key_map.items():
             if tag_key is not None:
                 metadata[field][i] = _extract_first_float(tags.get(tag_key))
+        if explicit_rotation_fields:
+            from .workflow_runner import tiff_metadata
+            metadata["angle"][i] = tiff_metadata(file).get("angle_deg", np.nan)
 
     return metadata
 
@@ -374,7 +395,38 @@ def load_tomography_inputs(config, *, ncore=None):
     )
 
     num_proj = projections.shape[0]
-    angles = np.asarray(metadata.get("angle", np.zeros(num_proj)), dtype=np.float32)
+    from .workflow import default_recipe, validate_recipe
+    angle_request = default_recipe()
+    angle_request["input"].update({key: config[key] for key in
+        ("angles_deg", "angle_key", "angle_scale", "angle_offset_deg", "angle_unwrap") if key in config})
+    angle_options = validate_recipe(angle_request)["input"]
+    supplied = angle_options.get("angles_deg")
+    if supplied is not None:
+        angles = np.asarray(supplied, dtype=np.float64)
+        if angles.size != num_proj:
+            originals = sorted(data_dir.glob(config.get("projection_pattern", "StackTomo*.tif")))
+            if angles.size != len(originals):
+                raise ValueError("angles_deg must match original or selected projection count")
+            angles = angles[::skip_files][:max_files]
+    elif "metadata_fields" in config and "angle_key" not in config:
+        # Explicit keyword metadata mappings remain available for older custom
+        # beamline formats; the safe default requires complete motor labels.
+        angles = np.asarray(metadata.get("angle", []), dtype=np.float64)
+    else:
+        from .workflow_runner import tiff_metadata
+        angles = np.asarray([tiff_metadata(path, angle_options.get("angle_key", "auto")).get("angle_deg", np.nan)
+                             for path in metadata["files"]], dtype=np.float64)
+    if angles.shape != (num_proj,) or not np.isfinite(angles).all():
+        raise ValueError("One finite recognized angle per projection is required; supply explicit angles_deg")
+    if angle_options.get("angle_unwrap", False):
+        angles = np.rad2deg(np.unwrap(np.deg2rad(angles)))
+    angles = angles * angle_options.get("angle_scale", 1.) + angle_options.get("angle_offset_deg", 0.)
+    if not np.isfinite(angles).all():
+        raise ValueError("Transformed projection angles must be finite")
+    angles = angles.astype(np.float32)
+    metadata["angle"] = angles.copy()
+    metadata["angle_selection"] = {key: angle_options.get(key, default) for key, default in
+        (("angle_key", "auto"), ("angle_scale", 1.), ("angle_offset_deg", 0.), ("angle_unwrap", False))}
     first_file = metadata["files"][0]
     tif_tags_list = metadata.get("tif_tags")
     tif_tags = tif_tags_list[0] if tif_tags_list else get_tiff_tags(first_file)
@@ -1023,7 +1075,7 @@ def normalize_white_dark(
         white = data.white_combined
     dark = data.dark_combined
 
-    projections = normalize(
+    projections = normalize_for_processing(
         np.asarray(data.projections, dtype=np.float32),
         np.asarray(white, dtype=np.float32),
         np.asarray(dark, dtype=np.float32),
@@ -1566,10 +1618,16 @@ def create_leap_model(
     except ImportError as exc:
         raise ImportError("create_leap_model requires leapctype to be installed") from exc
 
+    if len(projections.shape) != 3 or min(projections.shape) < 1:
+        raise ValueError("Expected nonempty (angle,row,column) projections")
     num_angles, num_rows, num_cols = projections.shape
     center_row = 0.5 * (num_rows - 1) if center_row is None else center_row
     center_col = 0.5 * (num_cols - 1) if center_col is None else center_col
     phis = np.asarray(angles, dtype=np.float32)
+    if phis.shape != (num_angles,) or not np.isfinite(phis).all():
+        raise ValueError("One finite angle in degrees is required per projection")
+    if not np.isfinite([pixel_height, pixel_width, center_row, center_col]).all() or min(pixel_height, pixel_width) <= 0:
+        raise ValueError("Finite centers and positive finite pixel pitches are required")
 
     model = leap.tomographicModels()
     if geometry == "parallel":
@@ -1873,6 +1931,9 @@ def reconstruct_leap_chunk(
     preconditioner="SQS",
     keep_fbp=False,
     fbp_preview_slice=None,
+    host_memory_budget_gb=None,
+    progress=None,
+    cancel_event=None,
     **iterative_kwargs,
 ):
     """Reconstruct one padded z chunk with FBP and optional refinement.
@@ -1882,6 +1943,11 @@ def reconstruct_leap_chunk(
     and returns a sequence bound to the internal cropped LEAP model.
     ``fbp_preview_slice`` retains only one requested global 2-D FBP slice for
     diagnostics, avoiding the full-volume copy made by ``keep_fbp=True``.
+    ``host_memory_budget_gb`` bounds host working memory before the detector
+    crop and volume allocations, using this slab's actual detector row support.
+    ``progress`` receives a fraction and message at each phase and at the
+    start of each iteration reported by LEAP. ``cancel_event`` is checked
+    between phases and at iteration boundaries where LEAP can safely stop.
     """
     try:
         import leapctype as leap
@@ -1890,6 +1956,27 @@ def reconstruct_leap_chunk(
 
     z = model.z_samples()
     total_slices = z.size
+    for name, value, minimum in (("slice_start", slice_start, 0), ("chunk_size", chunk_size, 1), ("pad_each", pad_each, 0), ("num_iter", num_iter, 0)):
+        if not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value < minimum:
+            raise ValueError(f"{name} must be an integer >= {minimum}")
+    if slice_start >= total_slices:
+        raise ValueError("Requested chunk has no slices")
+    method = "FBP" if iterative_method is None else iterative_method.upper()
+    if method not in ("NONE", "FBP", "RWLS", "SIRT", "MLTR", "ASDPOCS"):
+        raise ValueError("Unsupported iterative_method")
+    refine = method not in ("NONE", "FBP") and num_iter > 0
+
+    def check_canceled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Reconstruction canceled")
+
+    def update(fraction, message):
+        check_canceled()
+        if progress is not None:
+            progress(fraction, message)
+            check_canceled()
+
+    update(0.0, "Preparing LEAP reconstruction slab")
     slice_start = int(slice_start)
     slice_end = min(total_slices - 1, slice_start + int(chunk_size) - 1)
     num_z = slice_end - slice_start + 1
@@ -1905,14 +1992,41 @@ def reconstruct_leap_chunk(
 
     chunk_model = leap.tomographicModels()
     chunk_model.copy_parameters(model)
+    # Native parallel-beam geometry requires numZ == numRows in LEAP. A
+    # mathematically equivalent modular model permits arbitrary padded slabs.
+    if chunk_model.get_geometry() == "PARALLEL":
+        chunk_model.convert_to_modularbeam()
     chunk_model.set_numZ(num_z_expanded)
     chunk_model.set_offsetZ(chunk_model.get_offsetZ() + z[expanded_start] - chunk_model.get_z0())
 
     row_range = chunk_model.rowRangeNeededForBackprojection()
-    proj_chunk = chunk_model.cropProjections(row_range, None, projections)
+    if host_memory_budget_gb is not None:
+        from .preparation_memory import GIB, preparation_available_bytes
 
+        detector_rows = int(row_range[1]) - int(row_range[0]) + 1
+        projection_bytes = 4 * projections.shape[0] * detector_rows * projections.shape[2]
+        volume_bytes = 4 * num_z_expanded * chunk_model.get_numY() * chunk_model.get_numX()
+        projection_copies, volume_copies = (4, 6) if refine else (3, 3)
+        working_bytes = projection_copies * projection_bytes + volume_copies * volume_bytes
+        available = preparation_available_bytes(host_memory_budget_gb)
+        if working_bytes > available:
+            raise MemoryError(
+                f"LEAP reconstruction needs about {working_bytes / GIB:.2f} GiB of additional host RAM "
+                f"for {num_z_expanded} padded slices and {detector_rows} detector rows, "
+                f"with {available / GIB:.2f} GiB available. Reduce the slab size or padding, "
+                "increase binning, or allocate more RAM."
+            )
+    # LEAP cropRows resets numZ/offsetZ for parallel/fan geometries. Preserve
+    # the requested physical slab after cropping detector support.
+    slab_offset = chunk_model.get_offsetZ()
+    proj_chunk = chunk_model.cropProjections(row_range, None, projections)
+    chunk_model.set_numZ(num_z_expanded)
+    chunk_model.set_offsetZ(slab_offset)
+
+    update(0.05, "Initializing with LEAP FBP" if refine else "Running LEAP FBP")
     recon_chunk = chunk_model.allocate_volume()
     recon_chunk = chunk_model.FBP(proj_chunk, recon_chunk)
+    check_canceled()
     fbp_recon = recon_chunk.copy() if keep_fbp else None
     fbp_preview = None
     if fbp_preview_slice is not None:
@@ -1925,20 +2039,46 @@ def reconstruct_leap_chunk(
             dtype=np.float32,
         ).copy()
 
-    if iterative_method is not None and int(num_iter) > 0:
-        recon_chunk = run_leap_iterative_method(
-            chunk_model,
-            proj_chunk,
-            recon_chunk,
-            method=iterative_method,
-            num_iter=num_iter,
-            filters=filters,
-            preconditioner=preconditioner,
-            **iterative_kwargs,
-        )
+    if refine:
+        update(0.15, f"Starting LEAP {method} ({num_iter} iterations)")
+
+        def solve():
+            return run_leap_iterative_method(
+                chunk_model,
+                proj_chunk,
+                recon_chunk,
+                method=method,
+                num_iter=num_iter,
+                filters=filters,
+                preconditioner=preconditioner,
+                **iterative_kwargs,
+            )
+
+        if progress is not None or cancel_event is not None:
+            # Let solvers finish when they may have in-place input changes or
+            # subset geometry to restore after the loop.
+            can_stop = method in ("RWLS", "SIRT") or (
+                method == "ASDPOCS" and int(iterative_kwargs.get("num_subsets", 1)) <= 1
+            )
+
+            def iteration(step):
+                if can_stop:
+                    check_canceled()
+                if progress is not None:
+                    progress(0.15 + 0.85 * (step - 1) / num_iter,
+                             f"LEAP {method} iteration {step}/{num_iter}")
+                if can_stop:
+                    check_canceled()
+
+            with report_iterations(leap, chunk_model, method, num_iter, iteration):
+                recon_chunk = solve()
+        else:
+            recon_chunk = solve()
+        check_canceled()
 
     pad_end = recon_chunk.shape[0] - pad_after if pad_after > 0 else recon_chunk.shape[0]
     recon_core = recon_chunk[pad_before:pad_end]
+    update(1.0, f"LEAP {method if refine else 'FBP'} complete")
 
     return ReconChunkResult(
         recon=recon_chunk,
@@ -1985,7 +2125,7 @@ def save_reconstruction_chunk(
 
 
 _LEAP_VOLUME_MANIFEST_SCHEMA = 1
-_PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA = 1
+_PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA = 2
 
 
 def _utc_timestamp():
@@ -2023,12 +2163,11 @@ def _manifest_value(value):
 
 
 def tomography_input_signature(config):
-    """Return a cheap, stable identity for the TIFF inputs selected by *config*.
+    """Return a content identity for the TIFF inputs selected by *config*.
 
     The signature contains the effective loader options plus each selected file's
-    absolute path, size, and modification time.  It deliberately does not hash
-    image contents, which would make checking a large cache as expensive as
-    reading the dataset itself.
+    absolute path, size, modification time, and streamed SHA-256 digest. This
+    requires reading selected sources when validating a reusable cache.
     """
     data_dir = Path(config["data_dir"])
     stack_options = (
@@ -2054,11 +2193,16 @@ def tomography_input_signature(config):
         entries = []
         for path in paths:
             stat = path.stat()
+            checksum = _file_sha256(path)
+            after = path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise RuntimeError(f"Source changed while hashing: {path}")
             entries.append(
                 {
                     "path": str(path.resolve()),
                     "size": int(stat.st_size),
                     "mtime_ns": int(stat.st_mtime_ns),
+                    "sha256": checksum,
                 }
             )
         selected_files[name] = entries
@@ -2080,6 +2224,7 @@ def tomography_input_signature(config):
             "dark_max_files",
             "dtype",
             "use_fast_binning",
+            "angles_deg", "angle_key", "angle_scale", "angle_offset_deg", "angle_unwrap",
         )
         if key in config
     }
@@ -2128,13 +2273,18 @@ def load_preprocessed_tomography_cache(cache_path, *, metadata=None, cache_dtype
     with manifest_path.open("r", encoding="utf-8") as stream:
         manifest = json.load(stream)
     if manifest.get("schema_version") != _PREPROCESSED_TOMOGRAPHY_CACHE_SCHEMA:
-        raise ValueError("Unsupported preprocessed tomography cache schema")
+        raise ValueError("Unsupported preprocessed tomography cache schema; rebuild legacy caches to record payload checksums")
     configuration, expected_hash = _cache_configuration_hash(metadata, cache_dtype)
     if manifest.get("configuration_hash") != expected_hash:
         raise ValueError(
             "Preprocessed tomography cache does not match the selected inputs or "
             "preprocessing settings. Use a new cache path or overwrite the cache."
         )
+    if _cache_configuration_hash(manifest.get("configuration", {}).get("metadata"), cache_dtype)[1] != expected_hash:
+        raise ValueError("Preprocessed tomography cache configuration was modified")
+    for key, path in (("projections_sha256", projections_path), ("angles_sha256", angles_path)):
+        if manifest.get(key) != _file_sha256(path):
+            raise ValueError("Preprocessed tomography cache payload checksum mismatch")
 
     projections = np.load(projections_path, mmap_mode="r")
     angles = np.load(angles_path, mmap_mode="r")
@@ -2177,16 +2327,18 @@ def save_preprocessed_tomography_cache(
         )
     # Invalidate an old manifest before replacing any data file. This ensures
     # that a preempted overwrite is always detected as incomplete on resume.
-    if overwrite:
-        manifest_path.unlink(missing_ok=True)
     projections_path.parent.mkdir(parents=True, exist_ok=True)
     configuration, configuration_hash = _cache_configuration_hash(metadata, cache_dtype)
     projections = np.ascontiguousarray(data.projections, dtype=cache_dtype)
     angles = np.ascontiguousarray(
         np.asarray(data.angles if data.angles is not None else [], dtype=np.float32)
     )
-    if angles.ndim != 1 or angles.size != projections.shape[0]:
+    if projections.ndim != 3 or min(projections.shape) < 1 or not np.isfinite(projections).all():
+        raise ValueError("data.projections must be a finite nonempty (angle,row,column) stack")
+    if angles.ndim != 1 or angles.size != projections.shape[0] or not np.isfinite(angles).all():
         raise ValueError("data.angles must contain one angle per projection")
+    if overwrite:
+        manifest_path.unlink(missing_ok=True)
 
     token = uuid4().hex
     temporary_paths = [
@@ -2205,6 +2357,8 @@ def save_preprocessed_tomography_cache(
             "projection_shape": list(projections.shape),
             "projection_dtype": str(projections.dtype),
             "angles_shape": list(angles.shape),
+            "projections_sha256": _file_sha256(temporary_paths[0]),
+            "angles_sha256": _file_sha256(temporary_paths[1]),
             "tif_tags": _manifest_value(data.tif_tags),
             "white_shift": _manifest_value(data.white_shift),
         }
@@ -2242,6 +2396,11 @@ def _leap_model_manifest(model):
         "get_offsetZ",
         "get_tiltAngle",
         "get_numTVneighbors",
+        "get_angles",
+        "get_sourcePositions",
+        "get_moduleCenters",
+        "get_rowVectors",
+        "get_colVectors",
     )
     signature = {}
     for getter_name in getters:
@@ -2359,6 +2518,36 @@ def _valid_tiff_slice(path, expected_shape):
             )
     except (IndexError, OSError, TypeError, ValueError, tifffile.TiffFileError):
         return False
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        while block := stream.read(8 * 1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _projection_sha256(projections):
+    """Hash lazy CPU/GPU stacks without materializing the complete acquisition."""
+    digest = hashlib.sha256()
+    for index in range(projections.shape[0]):
+        block = projections[index:index + 1]
+        if hasattr(block, "detach"):
+            block = block.detach().cpu().numpy()
+        digest.update(np.ascontiguousarray(block).tobytes())
+    return digest.hexdigest()
+
+
+def _locked_volume(function):
+    @wraps(function)
+    def locked(*args, **kwargs):
+        if kwargs.get("export_tiff", True) and kwargs.get("output_dir") is not None:
+            from .workflow_runner import _run_lock
+            with _run_lock(kwargs["output_dir"]):
+                return function(*args, **kwargs)
+        return function(*args, **kwargs)
+    return locked
 
 
 def _valid_diagnostic_png(path):
@@ -2527,6 +2716,7 @@ def _save_chunk_boundary_diagnostics(
     return payload
 
 
+@_locked_volume
 def reconstruct_leap_volume(
     model,
     projections,
@@ -2701,10 +2891,17 @@ def reconstruct_leap_volume(
         "base_filename": str(base_filename),
         "projection_shape": list(projections_shape),
         "projection_dtype": str(getattr(projections, "dtype", "unknown")),
+        "projection_sha256": _projection_sha256(projections) if export_tiff else None,
         "model": _leap_model_manifest(model),
         "z_range": [slice_start, slice_stop],
         "xy_crop": {"y": [y_start, y_stop], "x": [x_start, x_stop]},
         "output_shape": list(output_shape),
+        "index_origin": [slice_start, y_start, x_start],
+        "voxel_spacing_mm": [
+            float(model.get_voxelHeight()) if hasattr(model, "get_voxelHeight") else None,
+            float(model.get_voxelWidth()) if hasattr(model, "get_voxelWidth") else None,
+            float(model.get_voxelWidth()) if hasattr(model, "get_voxelWidth") else None,
+        ],
         "output_dtype": "float32",
         "chunk_size": chunk_size,
         "pad_each": pad_each,
@@ -2758,8 +2955,14 @@ def reconstruct_leap_volume(
                     "Existing reconstruction manifest does not match the current "
                     "geometry, crop, chunk, iterative, or filter settings"
                 )
+            stored_configuration = json.dumps(manifest.get("configuration"), sort_keys=True, separators=(",", ":"))
+            if hashlib.sha256(stored_configuration.encode("utf-8")).hexdigest() != configuration_hash:
+                raise ValueError("Existing reconstruction manifest configuration was modified")
             if len(manifest.get("chunks", ())) != len(chunk_records):
                 raise ValueError("Existing reconstruction manifest has an invalid chunk plan")
+            for expected, recorded in zip(chunk_records, manifest["chunks"]):
+                if any(recorded.get(key) != expected[key] for key in ("index", "core_start", "core_stop", "keep_start", "keep_stop", "files")):
+                    raise ValueError("Existing reconstruction manifest has an invalid chunk plan")
             chunk_records = manifest["chunks"]
         else:
             existing_outputs = [path for path in expected_paths if path.exists()]
@@ -2795,6 +2998,7 @@ def reconstruct_leap_volume(
             record.setdefault("diagnostic_metrics", None)
             files_are_valid = all(
                 _valid_tiff_slice(output_path / filename, expected_slice_shape)
+                and record.get("file_sha256", {}).get(filename) == _file_sha256(output_path / filename)
                 for filename in record["files"]
             )
             diagnostic_is_valid = (
@@ -2877,6 +3081,8 @@ def reconstruct_leap_volume(
                     f"Chunk {record['index']} produced shape {cropped_chunk.shape}; "
                     f"expected {expected_chunk_shape}"
                 )
+            if not np.isfinite(cropped_chunk).all():
+                raise ValueError(f"Chunk {record['index']} produced nonfinite attenuation coefficients")
 
             if diagnostic_writer is not None:
                 if chunk_result.fbp_preview is None:
@@ -2926,6 +3132,7 @@ def reconstruct_leap_volume(
                     for filename in record["files"]
                 ):
                     raise OSError(f"TIFF validation failed for chunk {record['index']}")
+                record["file_sha256"] = {filename: _file_sha256(output_path / filename) for filename in record["files"]}
             else:
                 destination_start = record["keep_start"] - slice_start
                 destination_stop = record["keep_stop"] - slice_start

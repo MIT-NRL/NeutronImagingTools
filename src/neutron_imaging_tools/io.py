@@ -17,6 +17,77 @@ from tqdm import tqdm
 from .utils import bin_2d_array, bin_2d_array_fast
 
 
+
+def read_tiff_image(
+    path, *, crop_region=None, binning=(1, 1), use_fast_binning=True,
+    ncore=1, dtype=np.float32, max_decode_bytes=None, allow_rgb=False,
+    minimum_shape=None,
+):
+    """Read one detector image, cropping before binning and casting last.
+
+    Uncompressed TIFFs are mapped read-only in their native dtype. For TIFFs
+    requiring decoding, ``max_decode_bytes`` bounds the uncompressed first
+    series allocation (before cropping). ``dtype=None`` preserves the native
+    dtype when no binning or RGB conversion is needed. ``minimum_shape``
+    validates detector rows/columns before mapping or decoding.
+    """
+    if max_decode_bytes is not None and max_decode_bytes < 0:
+        raise ValueError("max_decode_bytes must be >= 0")
+    with tifffile.TiffFile(path) as tif:
+        series = tif.series[0]
+        shape, axes = tuple(series.shape), series.axes
+        rgb = tif.pages[0].photometric == tifffile.PHOTOMETRIC.RGB
+        # Validate metadata before mapping or allocating decoded image data.
+        detector_shape, detector_axes = shape, axes
+        while (len(detector_shape) > 2 and detector_shape[0] == 1
+               and detector_axes[0] not in "YXS"):
+            detector_shape, detector_axes = detector_shape[1:], detector_axes[1:]
+        if rgb:
+            valid = (allow_rgb and len(detector_shape) == 3
+                     and "S" in detector_axes
+                     and detector_shape[detector_axes.index("S")] >= 3)
+        else:
+            valid = len(detector_shape) == 2
+        if not valid:
+            raise ValueError(f"Expected a 2D TIFF image, got {shape} from {path}.")
+        if minimum_shape is not None:
+            required = tuple(minimum_shape)
+            if len(required) != 2 or any(int(size) != size or size < 0 for size in required):
+                raise ValueError("minimum_shape must contain two nonnegative integers")
+            spatial_shape = tuple(
+                size for size, axis in zip(detector_shape, detector_axes) if axis != "S"
+            ) if rgb else detector_shape
+            if any(actual < minimum for actual, minimum in zip(spatial_shape, required)):
+                raise ValueError(
+                    f"TIFF detector shape {spatial_shape} is smaller than required "
+                    f"minimum_shape={required}: {path}"
+                )
+        try:
+            image = tifffile.memmap(path, series=0, mode="r")
+        except (ValueError, TypeError, OSError):
+            decode_bytes = int(np.prod(shape, dtype=object)) * series.dtype.itemsize
+            if max_decode_bytes is not None and decode_bytes > max_decode_bytes:
+                raise MemoryError(
+                    f"TIFF decode requires {decode_bytes} bytes, exceeding "
+                    f"max_decode_bytes={max_decode_bytes}: {path}"
+                )
+            image = series.asarray(maxworkers=max(1, int(ncore or 1)))
+    while image.ndim > len(detector_shape):
+        image = image[0]
+    if rgb:
+        sample_axis = detector_axes.index("S")
+        image = np.median(np.take(image, range(3), axis=sample_axis), axis=sample_axis)
+    if crop_region is not None:
+        image = image[crop_region]
+    if image.ndim != 2:
+        raise ValueError(f"Crop must preserve a 2D image, got {image.shape}.")
+    if use_fast_binning:
+        image = bin_2d_array_fast(image, binning, ncore=ncore)
+    else:
+        image = bin_2d_array(image, binning)
+    return np.ascontiguousarray(image, dtype=dtype)
+
+
 def get_tiff_tags(file):
     """Return TIFF tags from the first page of ``file`` as a name-to-value dict."""
     tif_tags = {}
@@ -187,14 +258,10 @@ def import_tiff_stack(
             f"No files found in '{data_dir}' matching pattern '{file_pattern}'"
         )
 
-    bin_fn = bin_2d_array_fast if use_fast_binning else bin_2d_array
-
-    sample = imageio.imread(files[0])
-    sample_proc = sample[crop_region] if crop_region is not None else sample
-    if use_fast_binning:
-        sample_proc = bin_fn(sample_proc, binning, ncore=ncore)
-    else:
-        sample_proc = bin_fn(sample_proc, binning)
+    sample_proc = read_tiff_image(
+        files[0], crop_region=crop_region, binning=binning,
+        use_fast_binning=use_fast_binning, ncore=ncore, dtype=None,
+    )
 
     num_files = len(files)
     stack_shape = (num_files,) + sample_proc.shape
@@ -241,14 +308,12 @@ def import_tiff_stack(
 
     def _process_one(index_file):
         i, file = index_file
-        image = imageio.imread(file)
-        image = image[crop_region] if crop_region is not None else image
-        if use_fast_binning:
-            # Avoid oversubscription when using file-level threads.
-            local_ncore = 1 if file_workers > 1 else ncore
-            binned = bin_fn(image, binning, ncore=local_ncore)
-        else:
-            binned = bin_fn(image, binning)
+        # Avoid oversubscription when using file-level threads.
+        local_ncore = 1 if file_workers > 1 else ncore
+        binned = read_tiff_image(
+            file, crop_region=crop_region, binning=binning,
+            use_fast_binning=use_fast_binning, ncore=local_ncore, dtype=None,
+        )
 
         tags = None
         if include_tags or metadata_fields:
@@ -429,6 +494,7 @@ def save_reconstructed_slices(recon, output_dir, base_filename="recon", save_con
 
 
 __all__ = [
+    'read_tiff_image',
     "get_tiff_tags",
     "import_tiff_stack",
     "save_reconstructed_slices",

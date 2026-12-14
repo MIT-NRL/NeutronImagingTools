@@ -18,6 +18,8 @@ class FakeLeapModel:
         self._num_y = int(num_y)
         self._num_x = int(num_x)
         self._offset_z = 0.0
+        self._geometry = "PARALLEL"
+        self._num_rows = int(num_z)
 
     def z_samples(self):
         return np.arange(self._num_z, dtype=np.float32)
@@ -39,6 +41,14 @@ class FakeLeapModel:
         self._num_y = other._num_y
         self._num_x = other._num_x
         self._offset_z = other._offset_z
+        self._geometry = other._geometry
+        self._num_rows = other._num_rows
+
+    def get_geometry(self):
+        return self._geometry
+
+    def convert_to_modularbeam(self):
+        self._geometry = "MODULAR"
 
     def set_numZ(self, num_z):
         self._num_z = int(num_z)
@@ -56,9 +66,16 @@ class FakeLeapModel:
         return (0, 1)
 
     def cropProjections(self, row_range, col_range, projections):
-        return projections.copy()
+        self._num_rows = row_range[1] - row_range[0] + 1
+        # Model LEAP's geometry reset during cropRows, which must not move the
+        # requested physical reconstruction slab or expand its volume again.
+        self._num_z = self._num_rows
+        self._offset_z = -1000.0
+        return projections[:, row_range[0]:row_range[1] + 1].copy()
 
     def allocate_volume(self):
+        if self._geometry == "PARALLEL" and self._num_z != self._num_rows:
+            raise ValueError("Native PARALLEL requires numZ == numRows")
         return np.zeros(
             (self._num_z, self._num_y, self._num_x), dtype=np.float32
         )
@@ -92,6 +109,45 @@ class LeapVolumeReconstructionTests(unittest.TestCase):
                 self.projections,
                 **settings,
             )
+
+    def test_chunk_preserves_physical_slab_after_crop_and_parallel_conversion(self):
+        with patch.dict(sys.modules, {"leapctype": self.fake_leap}):
+            result = reconstruction.reconstruct_leap_chunk(
+                self.model, self.projections, slice_start=3, chunk_size=2, pad_each=1,
+            )
+        self.assertEqual(result.model.get_geometry(), "MODULAR")
+        self.assertEqual(result.model.get_numZ(), 4)
+        self.assertEqual(result.model.get_offsetZ(), 2.0)
+        np.testing.assert_array_equal(result.recon[:, 0, 0], [2, 3, 4, 5])
+        np.testing.assert_array_equal(result.recon_core[:, 0, 0], [3, 4])
+        self.assertEqual(self.model.get_geometry(), "PARALLEL")
+        self.assertEqual(self.model.get_numZ(), 7)
+        self.assertEqual(self.model.get_offsetZ(), 0.0)
+
+    def test_chunk_host_budget_accounts_for_all_required_detector_rows(self):
+        with patch.dict(sys.modules, {"leapctype": self.fake_leap}), patch(
+            "neutron_imaging_tools.preparation_memory.preparation_available_bytes", return_value=500
+        ), patch.object(FakeLeapModel, "cropProjections") as crop:
+            with self.assertRaisesRegex(MemoryError, "1 padded slices and 2 detector rows"):
+                reconstruction.reconstruct_leap_chunk(
+                    self.model, self.projections, slice_start=3, chunk_size=1, pad_each=0,
+                    host_memory_budget_gb=1,
+                )
+        crop.assert_not_called()
+
+    def test_fbp_host_budget_is_smaller_than_iterative_budget(self):
+        options = dict(slice_start=3, chunk_size=1, pad_each=0, host_memory_budget_gb=1)
+        with patch.dict(sys.modules, {"leapctype": self.fake_leap}), patch(
+            "neutron_imaging_tools.preparation_memory.preparation_available_bytes", return_value=800
+        ):
+            result = reconstruction.reconstruct_leap_chunk(
+                self.model, self.projections, **options,
+            )
+            self.assertEqual(result.recon_core.shape, (1, 4, 5))
+            with self.assertRaises(MemoryError):
+                reconstruction.reconstruct_leap_chunk(
+                    self.model, self.projections, iterative_method="RWLS", num_iter=1, **options,
+                )
 
     def test_exports_cropped_float32_slices_and_complete_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -311,6 +367,33 @@ class LeapVolumeReconstructionTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "does not match"):
                 self.run_export(directory, pad_each=2)
+
+    def test_resume_rejects_changed_projection_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_export(directory)
+            self.projections[0, 0, 0] = 1
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                self.run_export(directory)
+
+    def test_resume_recomputes_same_shape_tiff_with_modified_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_export(directory)
+            path = Path(directory) / "volume_0003.tif"
+            image = tifffile.imread(path)
+            image[0, 0] += 100
+            tifffile.imwrite(path, image)
+            resumed = self.run_export(directory)
+            self.assertEqual(resumed.skipped_chunks, 2)
+            self.assertEqual(tifffile.imread(path)[0, 0], 3.)
+
+    def test_resume_rejects_modified_chunk_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_export(directory)
+            manifest = json.loads(result.manifest_path.read_text())
+            manifest["chunks"][0]["keep_start"] += 1
+            result.manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "invalid chunk plan"):
+                self.run_export(directory)
 
     def test_export_disabled_returns_cropped_volume(self):
         with patch.dict(sys.modules, {"leapctype": self.fake_leap}):
