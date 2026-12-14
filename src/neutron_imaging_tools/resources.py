@@ -9,8 +9,10 @@ from contextlib import contextmanager, ExitStack
 import math
 import os
 import sys
+import threading
 from pathlib import Path
 
+_RESOURCE_LOCK = threading.RLock()
 _GIB = 1024 ** 3
 _THREAD_VARIABLES = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
                      'NUMEXPR_NUM_THREADS', 'RAYON_NUM_THREADS', 'NUMBA_NUM_THREADS')
@@ -130,8 +132,13 @@ def detect_local_limits():
     if slurm_mb:
         allocation_limits.append(int(slurm_mb * 1024 ** 2))
         memory_limits.append(allocation_limits[-1])
-    if not memory_limits:
-        raise RuntimeError('Cannot determine available memory for local execution')
+    if not meminfo and not cgroup_memory:
+        # Windows and macOS have no /proc/meminfo. Still respect scheduler limits.
+        import psutil
+
+        memory = psutil.virtual_memory()
+        memory_limits.append(memory.available)
+        meminfo["MemTotal"] = memory.total
     memory_bytes = min(memory_limits)
     allocation_constrained = bool(allocation_limits)
     if meminfo.get('MemTotal'):
@@ -141,6 +148,10 @@ def detect_local_limits():
         physical = _physical_cores(sorted(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
         physical = None
+    if physical is None and not sys.platform.startswith("linux"):
+        import psutil
+
+        physical = psutil.cpu_count(logical=False)
     physical = max(1, min(cpus, physical or cpus))
     return {'cpus': cpus, 'physical_cpus': physical, 'memory_bytes': memory_bytes,
             'memory_gb': memory_bytes // _GIB,
@@ -185,7 +196,12 @@ def resolve_local_resources(resources, *, process_cap=False):
         cap = limits['memory_gb']
     if cap < 1:
         raise MemoryError('Local execution requires at least 1 GiB of available memory')
-    result['cpus'] = min(result['cpus'], limits['cpus'])
+    cpu_cap = limits['cpus']
+    # SSH into a Slurm allocation can expose both SMT siblings but omit
+    # SLURM_CPUS_PER_TASK. Do not let a saved workstation budget double the grant.
+    if os.environ.get("SLURM_JOB_ID") and not os.environ.get("SLURM_CPUS_PER_TASK"):
+        cpu_cap = limits.get("physical_cpus", cpu_cap)
+    result['cpus'] = min(result['cpus'], cpu_cap)
     result['memory_gb'] = min(result['memory_gb'], cap)
     return result
 
@@ -202,9 +218,15 @@ def resource_environment(resources):
 def resource_context(resources):
     """Apply numerical thread budgets, restoring settings on exit.
 
-    Environment and native-library pool settings are process-wide. Callers must
-    serialize in-process jobs that use this context.
+    Environment, native pools and affinity are process-wide. Serialize jobs
+    across GUI windows while allowing nested scopes in the same worker.
     """
+    with _RESOURCE_LOCK, _resource_scope(resources):
+        yield resources
+
+
+@contextmanager
+def _resource_scope(resources):
     from ._bm3d_worker import worker_scope
 
     environment = resource_environment(resources)

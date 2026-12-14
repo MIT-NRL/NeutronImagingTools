@@ -202,6 +202,8 @@ def test_cli_progress_reports_only_committed_slices_and_finishes(tmp_path, monke
         assert json.loads(progress.read_text()) == {
             "fraction": 0.4, "message": "RWLS iteration 1/4", "blocks": [],
         }
+        kwargs["progress"](0.45, "Slices 2:3 · LEAP RWLS iteration 2/4")
+        assert json.loads(progress.read_text())["message"].endswith("iteration 2/4")
         kwargs["checkpoint"]("chunk-fixture", 2, 3)
         assert json.loads(progress.read_text())["blocks"] == [["chunk-fixture", 2, 3]]
         return {"stage": "reconstruction-fixture"}
@@ -224,6 +226,7 @@ def test_prepare_worker_uses_allocation_before_stage_headroom_checks(tmp_path, m
     monkeypatch.setattr(execution.subprocess, 'Popen', Mock(return_value=Mock(pid=123)))
     record = execution.launch_local(path, tmp_path / 'run', until='prepare')
     assert record['resources']['memory_gb'] == 4
+    assert record["command"][-2:] == ["--progress-file", record["progress_path"]]
     assert cli.main(record['command'][3:]) == 0
     workflow_runner.run_recipe.assert_called_once()
     assert cli.main(['run', str(path), '--run-dir', str(tmp_path / 'run')]) == 0

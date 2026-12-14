@@ -1,5 +1,6 @@
 {% set name = "neutron-imaging-tools" %}
-{% set version = "0.2.5" %}
+{% set pyproject = load_file_data("../pyproject.toml", from_recipe_dir=True) %}
+{% set version = pyproject["project"]["version"] %}
 
 package:
   name: {{ name }}
@@ -25,6 +26,10 @@ requirements:
     - lmfit
     - matplotlib
     - numpy
+    - opencv
+    - psutil
+    - threadpoolctl
+    - zarr >=3,<4
     - scikit-image
     - scipy
     - tifffile

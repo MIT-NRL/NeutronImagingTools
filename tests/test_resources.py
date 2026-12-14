@@ -106,3 +106,26 @@ def test_physical_cores_count_hyperthread_siblings_once(monkeypatch):
     recommended = resources.recommended_resources(limits)
     assert recommended['cpus'] == 4 and recommended['logical_cpus'] == 8
     assert recommended['memory_gb'] == int(256 * 0.85)
+
+
+def test_desktop_without_proc_uses_system_memory(monkeypatch):
+    import psutil
+
+    gib = 1024 ** 3
+    monkeypatch.setattr(resources, "_read", lambda path: "")
+    monkeypatch.setattr(resources, "_cgroup_paths", lambda: [])
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: Mock(total=16*gib, available=5*gib))
+    for key in ("SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU"):
+        monkeypatch.delenv(key, raising=False)
+    limits = resources.detect_local_limits()
+    assert limits["memory_bytes"] == 5*gib
+    assert limits["allocation_bytes"] == 16*gib
+    assert not limits["allocation_constrained"]
+
+
+def test_slurm_ssh_session_caps_saved_cpu_budget(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
+    monkeypatch.setattr(resources, "detect_local_limits",
+                        lambda: {"cpus": 40, "physical_cpus": 20, "memory_gb": 128})
+    assert resources.resolve_local_resources({"cpus": 40, "memory_gb": 10})["cpus"] == 20

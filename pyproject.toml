@@ -17,6 +17,7 @@ dependencies = [
     # OpenCV's medianBlur backs the default 3x3/5x5 outlier filter; without it
     # filtering falls back to a much slower threaded SciPy median.
     "opencv-python-headless",
+    "psutil",
     "scikit-image",
     "scipy",
     "tifffile",

@@ -137,7 +137,8 @@ def _snapshot_recipe(recipe_path, attempt, resources, *, local=False):
         effective = resolve_local_resources(effective, process_cap=True)
     request["execution"].update(effective)
     destination = save_recipe(request, attempt / "recipe.json")
-    destination.chmod(0o444)
+    if os.name != "nt":  # Windows read-only files prevent cleanup of completed attempts.
+        destination.chmod(0o444)
     return destination, effective
 
 
@@ -152,7 +153,7 @@ def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="
     snapshot, resources = _snapshot_recipe(recipe_path, attempt, overrides)
     progress_path = attempt / "progress.json"
     script = render_slurm_script(snapshot, run_dir, resources, until=until, resume=resume,
-                                 progress_path=progress_path if until == "reconstruct" else None)
+                                 progress_path=progress_path)
     script_path = attempt / "job.sbatch"
     script_path.write_text(script, encoding="utf-8")
     command = ["sbatch", "--parsable", str(script_path)]
@@ -228,7 +229,7 @@ def launch_local(recipe_path, run_dir, resources=None, *, until="reconstruct", r
     snapshot, resources = _snapshot_recipe(recipe_path, attempt, overrides, local=True)
     progress_path = attempt / "progress.json"
     command = _command(snapshot, run_dir, resources, until, resume,
-                       progress_path if until == "reconstruct" else None)
+                       progress_path)
     record = {"kind": "local", "status": "launching", "created": _now(), "command": command,
               "attempt_dir": str(attempt), "status_path": str(attempt / "status.json"),
               "progress_path": str(progress_path),
@@ -270,7 +271,7 @@ def cancel_local(attempt_or_status_path):
         return record
     # A durable request closes the startup race before signal handlers exist.
     (path.parent / "cancel.requested").write_text(_now() + "\n", encoding="utf-8")
-    if record["status"] == "launching":
+    if record["status"] == "launching" or not hasattr(os, "killpg"):
         return {**record, "status": "cancel_requested"}
     pid = record.get("supervisor_pid")
     if pid is None:

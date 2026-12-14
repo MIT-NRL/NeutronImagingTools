@@ -212,20 +212,22 @@ def keep_final_preparation(run_dir, *, progress=None, cancel_event=None):
             record["identity"] = _identity(record)
             # Persist provenance before removing any arrays. Flushing only the
             # temporary file would leave the directory rename vulnerable.
-            with NamedTemporaryFile(mode="w", dir=run_dir, encoding="utf-8", delete=False) as stream:
-                temporary = Path(stream.name)
-                try:
+            stream = NamedTemporaryFile(mode="w", dir=run_dir, encoding="utf-8", delete=False)
+            temporary = Path(stream.name)
+            try:
+                with stream:
                     json.dump(record, stream, indent=2, allow_nan=False)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    os.replace(temporary, run_dir / _MARKER)
+                os.replace(temporary, run_dir / _MARKER)
+                if hasattr(os, "O_DIRECTORY"):
                     descriptor = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
                     try:
                         os.fsync(descriptor)
                     finally:
                         os.close(descriptor)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            finally:
+                temporary.unlink(missing_ok=True)
         else:
             # A retry still requires an intact final payload.
             store.open_stage("preprocessed", verify_data=True)

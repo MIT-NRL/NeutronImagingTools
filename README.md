@@ -86,21 +86,11 @@ dependencies are resolved from conda-forge:
 conda install -c seanfayfar -c conda-forge neutron-imaging-tools
 ```
 
-OpenCV and TomoPy are optional backends. Install either one only when its
-features are needed:
+The current Conda recipe includes OpenCV for median filtering and Zarr 3
+for checkpoints. Add TomoPy for methods that require it.
 
 ```bash
-# Faster 3x3 and 5x5 median filtering via backend="opencv".
-conda install -c conda-forge opencv
-
-# Tomography preprocessing, stripe removal, and legacy TomoPy filtering.
 conda install -c conda-forge tomopy
-```
-
-To install the core package and both optional Conda backends in one command:
-
-```bash
-conda install -c seanfayfar -c conda-forge neutron-imaging-tools opencv tomopy
 ```
 
 LEAP is also optional. Its `leapctype` Python binding includes native C/C++ or
@@ -130,5 +120,7 @@ repository root:
 python -m pip install -e .
 ```
 
-Core dependencies are declared in `pyproject.toml`. OpenCV, TomoPy, and LEAP
-are optional integrations.
+For staged processing, the GUI or the `neutron-imaging-run` CLI, install
+`python -m pip install -e '.[workflow]'` to include Zarr 3. OpenCV is a core
+dependency. TomoPy and LEAP are separate, method-specific installations.
+Use the same version of the workflow package in the GUI and on compute nodes.

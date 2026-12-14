@@ -43,7 +43,9 @@ def main(argv=None):
 
         def progress(fraction, message):
             telemetry.update(fraction=max(telemetry["fraction"], fraction), message=message)
-            publish()
+            # Do not hide a short step or leave "Starting LEAP" on screen
+            # throughout the first long solver iteration.
+            publish(force=" iteration " in message)
 
         def checkpoint(name, start, stop):
             telemetry["blocks"].append([name, start, stop])

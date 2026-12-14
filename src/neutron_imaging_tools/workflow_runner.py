@@ -10,7 +10,6 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from functools import wraps
-import fcntl
 import inspect
 import threading
 from datetime import datetime, timezone
@@ -34,6 +33,7 @@ PROJECTION_CHUNK_ROWS = 256
 PREPARED_ATTENUATION = "attenuation-prepared"
 ATTENUATION_FLOOR = 1e-6
 
+from .locking import lock_writer
 from .normalization import NORMALIZATION_POLICY, _repair_missing, normalize, normalize_for_processing
 from .preparation_memory import (
     MIB,
@@ -98,7 +98,7 @@ def _run_lock(run_dir):
     path.mkdir(parents=True, exist_ok=True)
     with (path / ".workflow.lock").open("a+") as stream:
         try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_writer(stream)
         except BlockingIOError as exc:
             raise RuntimeError(
                 f"Another workflow is writing run directory {path}"
@@ -108,7 +108,6 @@ def _run_lock(run_dir):
             yield
         finally:
             _held_runs.paths = held
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def _locked_run(function):
@@ -1839,7 +1838,8 @@ def preview_recipe(recipe, run_dir, rows, *, progress=None, cancel_event=None, c
             images.extend(core)
             del result
             _emit(
-                progress, len(images) / len(rows), f"Reconstructed {len(images)}/{len(rows)} slices"
+                progress, 0.10 + 0.90 * len(images) / len(rows),
+                f"Reconstructed {len(images)}/{len(rows)} slices"
             )
     elif backend == "tomopy":
         import tomopy
