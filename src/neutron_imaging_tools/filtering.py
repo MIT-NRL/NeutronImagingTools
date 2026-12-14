@@ -220,7 +220,10 @@ def _tomopy_filter_frame(frame, size, dif, symmetric, ncore):
     try:
         import tomopy  # noqa: F401
     except ImportError as exc:
-        raise ImportError("The TomoPy backend requires tomopy") from exc
+        raise ImportError(
+            "The TomoPy backend requires tomopy. Install it with "
+            "'conda install -c conda-forge tomopy'."
+        ) from exc
 
     workers = _default_ncore() if ncore is None else ncore
     threshold = np.float32(dif)
@@ -263,6 +266,8 @@ def remove_outliers(
     available and otherwise falls back to SciPy. The default one-pass
     symmetric mask detects bright and dark outliers against the same median,
     avoiding the order dependence of consecutive bright and dark passes.
+    ``backend="opencv"`` requires the optional ``opencv`` Conda package;
+    ``backend="tomopy"`` requires the optional ``tomopy`` Conda package.
 
     For a stack, ``threshold_mode="shared"`` estimates one threshold from up
     to ``calibration_frames`` distributed images. This is recommended for
@@ -406,7 +411,10 @@ def _legacy_tomopy_remove_gammas(
     try:
         import tomopy as tp
     except ImportError as exc:
-        raise ImportError("Legacy negative-dif filtering requires tomopy") from exc
+        raise ImportError(
+            "Legacy negative-dif filtering requires tomopy. Install it with "
+            "'conda install -c conda-forge tomopy'."
+        ) from exc
 
     image_array = np.asarray(image)
     original_dtype = image_array.dtype
