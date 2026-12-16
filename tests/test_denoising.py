@@ -185,3 +185,17 @@ def test_macos_bm3d_reclaim_requires_local_explicit_budget(monkeypatch):
     monkeypatch.setattr(d.sys, 'platform', 'linux')
     with pytest.raises(MemoryError):
         denoise_image(image, 'bm3d_cpu', **kwargs)
+
+
+def test_planned_denoising_keeps_worker_share_and_emergency_guard(monkeypatch):
+    from neutron_imaging_tools import resources
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    limits = dict(cpus=2, memory_bytes=2 * 1024**3, allocation_bytes=16 * 1024**3)
+    monkeypatch.setattr(resources, "detect_local_limits", lambda: limits)
+    image = np.ones((32, 32), np.float32)
+    kwargs = dict(planned_headroom=True, return_diagnostics=True, memory_budget_mb=3072)
+    _, diag = denoise_image(image, "bm3d_cpu", **kwargs)
+    assert diag["memory_budget_mb"] == 3072
+    limits["memory_bytes"] = 1024**2
+    with pytest.raises(MemoryError):
+        denoise_image(image, "bm3d_cpu", **kwargs)

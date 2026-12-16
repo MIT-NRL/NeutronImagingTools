@@ -32,8 +32,10 @@ range. It does not invoke streak or ring correction. GPU BM3D uses bm3d_cupy;
 these are distinct implementations and numerical agreement is not promised.
 
 Memory estimates account for image buffers and BM3D patch/candidate groups.
-`memory_budget_mb` can impose a smaller budget; detected available host memory
-also bounds execution. GPU execution additionally checks VRAM and `chunk_size`; host and device budgets are independent.
+The application planner passes each worker its share of remaining memory
+using `memory_budget_mb` and `planned_headroom=True`. The planner accounts
+for application and worker memory before assigning shares. Low-memory and
+scheduler checks still apply. Standalone calls retain their availability check. GPU execution additionally checks VRAM and `chunk_size`; host and device budgets are independent.
 Estimates are conservative planning bounds, not allocator guarantees. CPU BM3D estimates reflect bm3dornl 0.12.1 streaming candidate matching:
 full-image buffers plus per-Rayon-worker tiled accumulation, bounded match
 groups and transform caches. It does not allocate a reference-by-candidate

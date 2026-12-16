@@ -166,12 +166,14 @@ def macos_bm3d_budget_mb(request_mb, limits):
 
 
 def denoise_image(image, method='none', params=None, *, return_diagnostics=False,
-                  cancel_event=None, memory_budget_mb=None, allow_macos_reclaim=False):
+                  cancel_event=None, memory_budget_mb=None, allow_macos_reclaim=False,
+                  planned_headroom=False):
     """Denoise one finite 2D frame, preserving input intensity units.
 
     Returns float32, or (float32 image, JSON-serializable diagnostics). Cancellation
     is checked before/after native calls; running native kernels cannot be stopped.
     memory_budget_mb limits the estimate, not actual allocations.
+    planned_headroom means a planner already deducted application usage.
     allow_macos_reclaim opts local CPU BM3D into a physical RAM ceiling
     instead of the instantaneous availability check. Requires an explicit budget.
     """
@@ -190,7 +192,12 @@ def denoise_image(image, method='none', params=None, *, return_diagnostics=False
     available_mb = limits['memory_bytes'] * 0.8 / 1024**2
     local_budget = (macos_bm3d_budget_mb(memory_budget_mb, limits)
                     if method == "bm3d_cpu" and allow_macos_reclaim else None)
-    if local_budget is not None:
+    if planned_headroom and memory_budget_mb is not None:
+        from .preparation_memory import application_headroom
+
+        # Do not charge the process a second time against a per-worker share.
+        memory_budget_mb = application_headroom(memory_budget_mb * 1024**2, limits, resident=0) / 1024**2
+    elif local_budget is not None:
         memory_budget_mb = local_budget
     elif memory_budget_mb is None:
         memory_budget_mb = available_mb
@@ -211,8 +218,8 @@ def denoise_image(image, method='none', params=None, *, return_diagnostics=False
                 effective_params=p.copy(), sigma_input_units=None, sigma_estimation=None,
                 package_versions={'numpy': np.__version__}, estimated_memory_mb=estimated_bytes / 1024**2,
                 input_range=[lo, hi], cancellation='before_and_after_native_call')
-    if local_budget is not None:
-        diag.update(memory_budget_mb=local_budget, available_at_start_mb=limits["memory_bytes"] / 1024**2)
+    if planned_headroom or local_budget is not None:
+        diag.update(memory_budget_mb=memory_budget_mb, available_at_start_mb=limits["memory_bytes"] / 1024**2)
     if method == 'bm3d_cpu' and min(a.shape) < p['patch_size']:
         raise ValueError('BM3D image dimensions must be at least patch_size')
     if method == 'none' or hi == lo:

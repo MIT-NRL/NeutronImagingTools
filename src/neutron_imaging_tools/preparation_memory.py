@@ -92,13 +92,8 @@ def process_resident_bytes():
 
 
 def preparation_available_bytes(budget_gb):
-    """Bound additional memory by both the requested total and system headroom."""
-    from .resources import detect_local_limits
-
-    return max(0, min(
-        int(budget_gb * GIB) - process_resident_bytes(),
-        detect_local_limits()["memory_bytes"],
-    ))
+    """New stage allocations share the remaining application budget."""
+    return application_headroom(budget_gb * GIB)
 
 
 def check_preparation_memory(estimated_bytes, budget_gb, operation):
@@ -111,3 +106,57 @@ def check_preparation_memory(estimated_bytes, budget_gb, operation):
             "Increase the allocation or use stronger binning/cropping."
         )
     return available
+
+
+def application_resident_bytes():
+    """Charge the GUI RSS once and workers' private pages where available."""
+    total = process_resident_bytes()
+    try:
+        import psutil
+    except ImportError:
+        return total
+    try:
+        root = psutil.Process()
+        launcher = os.environ.get("NIT_LOCAL_LAUNCHER_PID", "")
+        if launcher.isdecimal():
+            # A detached job can survive its GUI. Only trust a live ancestor.
+            for ancestor in root.parents():
+                if ancestor.pid == int(launcher):
+                    root = ancestor
+                    total = root.memory_info().rss
+                    break
+        children = root.children(recursive=True)
+    except (psutil.Error, OSError):
+        return total
+    for child in children:
+        try:
+            total += child.memory_full_info().uss
+        except (AttributeError, psutil.Error, OSError):
+            try:
+                total += child.memory_info().rss
+            except (psutil.Error, OSError):
+                pass  # A short-lived worker may already have exited.
+    return total
+
+
+def application_headroom(budget_bytes, limits=None, resident=None):
+    """Estimate additional bytes, preserving allocation and pressure guards."""
+    from .resources import detect_local_limits
+
+    if limits is None:
+        limits = detect_local_limits()
+    if resident is None:
+        resident = application_resident_bytes()
+    available = limits["memory_bytes"]
+    allocation = limits.get("allocation_bytes")
+    requested = max(0, int(budget_bytes))
+    if not allocation or limits.get("allocation_constrained") or os.environ.get("SLURM_JOB_ID"):
+        # The independent cgroup headroom already excludes resident usage.
+        return max(0, min(available, min(requested, allocation or requested) - resident))
+    # Reserve a small OS margin even when a user requests all physical RAM.
+    # Under severe pressure restrict new work to half the remaining RAM.
+    reserve = min(GIB, allocation // 10)
+    remaining = max(0, min(requested, allocation - reserve) - resident)
+    if available < reserve:
+        return min(remaining, available // 2)
+    return remaining

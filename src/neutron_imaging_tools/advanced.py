@@ -173,6 +173,7 @@ def preprocess_projections(projections, settings, *, progress=None, cancel_event
                 filtered = denoise_image(
                     image, denoise, denoise_params, cancel_event=cancel_event,
                     memory_budget_mb=settings.get("denoise_memory_budget_mb"),
+                    planned_headroom=settings.get("planned_headroom", False),
                 )
             elif denoise == "median":
                 filtered = ndimage.median_filter(image, **({"size": 3} | denoise_params))

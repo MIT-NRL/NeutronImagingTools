@@ -43,3 +43,48 @@ def test_preparation_budget_does_not_deduct_resident_memory_from_runtime_headroo
 
     assert preparation_memory.preparation_available_bytes(1) == 256 * mib
     assert preparation_memory.preparation_available_bytes(2) == 300 * mib
+
+
+def test_application_headroom_is_stable_and_respects_pressure_and_scheduler(monkeypatch):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    gib = 1024**3
+    limits = dict(allocation_bytes=16*gib, memory_bytes=4*gib)
+    headroom = preparation_memory.application_headroom
+    assert headroom(13*gib, limits, gib) == 12*gib
+    assert headroom(13*gib, dict(limits, memory_bytes=9*gib), gib) == 12*gib
+    assert headroom(13*gib, limits, 5*gib) == 8*gib
+    assert headroom(16*gib, limits, gib) == 14*gib
+    assert headroom(3*gib, limits, 4*gib) == 0
+    assert headroom(13*gib, dict(limits, memory_bytes=gib//2), gib) == gib//4
+    assert headroom(13*gib, dict(limits, allocation_constrained=True), gib) == 4*gib
+    monkeypatch.setenv("SLURM_JOB_ID", "42")
+    assert headroom(13*gib, limits, gib) == 4*gib
+
+
+def test_application_resident_includes_private_worker_pages(monkeypatch):
+    import psutil
+    from unittest.mock import Mock
+    parent = Mock()
+    worker = Mock()
+    worker.memory_full_info.return_value.uss = 73
+    parent.children.return_value = [worker]
+    monkeypatch.setattr(psutil, "Process", lambda: parent)
+    monkeypatch.setattr(preparation_memory, "process_resident_bytes", lambda: 101)
+    assert preparation_memory.application_resident_bytes() == 174
+
+
+def test_local_supervised_job_counts_gui_once(monkeypatch):
+    import psutil
+    from unittest.mock import Mock
+    gui, job = Mock(pid=77), Mock(pid=78)
+    gui.memory_info.return_value.rss = 120
+    job.parents.return_value = [gui]
+    job.memory_full_info.return_value.uss = 80
+    job.children.return_value = []
+    gui.children.return_value = [job]
+    monkeypatch.setenv("NIT_LOCAL_LAUNCHER_PID", "77")
+    monkeypatch.setattr(psutil, "Process", lambda: job)
+    monkeypatch.setattr(preparation_memory, "process_resident_bytes", lambda: 90)
+    assert preparation_memory.application_resident_bytes() == 200
+    job.parents.return_value = []
+    assert preparation_memory.application_resident_bytes() == 90

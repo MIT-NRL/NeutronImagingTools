@@ -1491,6 +1491,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
                     "denoise_method": denoise_method,
                     "denoise_params": settings["denoise_params"],
                     "denoise_memory_budget_mb": frame_budget_mb,
+                    "planned_headroom": True,
                 }
                 input_array = (writer.arrays if filter_rings else group)["projections"]
                 label = "Denoising" if denoise_method != "none" else "Saving prepared"

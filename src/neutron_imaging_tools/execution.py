@@ -239,6 +239,8 @@ def launch_local(recipe_path, run_dir, resources=None, *, until="reconstruct", r
     _write_json(record["status_path"], record)
     env = os.environ.copy()
     env.update(resource_environment(resources))
+    # A local supervisor and its workflow share the launcher's application cap.
+    env["NIT_LOCAL_LAUNCHER_PID"] = str(os.getpid())
     try:
         with open(record["log_path"], "ab", buffering=0) as log:
             proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--supervise", record["status_path"]],
