@@ -158,3 +158,30 @@ def test_cpu_memory_models_streaming_candidates_and_workers(monkeypatch):
     assert _estimate_working_memory(size, 'bm3d_cpu', p, {'cpus': 8}) > two
     monkeypatch.setenv('BM3D_TRANSFORM_CACHE_CAPACITY', '8192')
     assert _estimate_working_memory(size, 'bm3d_cpu', p, {'cpus': 8}) > two
+
+
+def test_macos_bm3d_reclaim_requires_local_explicit_budget(monkeypatch):
+    from neutron_imaging_tools import denoising as d, resources
+
+    limits = dict(cpus=10, memory_bytes=1024**2, allocation_bytes=16 * 1024**3)
+    monkeypatch.setattr(resources, 'detect_local_limits', lambda: limits)
+    monkeypatch.setattr(d.sys, 'platform', 'darwin')
+    monkeypatch.delenv('SLURM_JOB_ID', raising=False)
+    assert d.macos_bm3d_budget_mb(16 * 1024, limits) == .8 * 16 * 1024
+    assert d.macos_bm3d_budget_mb(None, limits) is None
+    image = np.ones((64, 64), np.float32)
+    with pytest.raises(MemoryError):
+        denoise_image(image, 'bm3d_cpu', memory_budget_mb=128)
+    kwargs = dict(allow_macos_reclaim=True, memory_budget_mb=128)
+    _, diag = denoise_image(image, 'bm3d_cpu', return_diagnostics=True, **kwargs)
+    assert diag['memory_budget_mb'] == 128
+    with pytest.raises(MemoryError):
+        denoise_image(image, 'bm3d_cpu', allow_macos_reclaim=True, memory_budget_mb=.1)
+    assert d.macos_bm3d_budget_mb(128, dict(limits, allocation_constrained=True)) is None
+    monkeypatch.setenv('SLURM_JOB_ID', 'test')
+    with pytest.raises(MemoryError):
+        denoise_image(image, 'bm3d_cpu', **kwargs)
+    monkeypatch.delenv('SLURM_JOB_ID')
+    monkeypatch.setattr(d.sys, 'platform', 'linux')
+    with pytest.raises(MemoryError):
+        denoise_image(image, 'bm3d_cpu', **kwargs)

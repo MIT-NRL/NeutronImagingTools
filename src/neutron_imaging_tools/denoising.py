@@ -10,6 +10,7 @@ import importlib.util
 from importlib.metadata import version, PackageNotFoundError
 import math
 import os
+import sys
 import time
 import numpy as np
 
@@ -152,13 +153,27 @@ def _estimate_working_memory(shape, method, params, limits):
     return estimate
 
 
+def macos_bm3d_budget_mb(request_mb, limits):
+    """Local radiography can use reclaimable memory up to the process budget.
+
+    Keep 20% of physical RAM outside the estimate. Never count swap as RAM
+    or relax an allocation imposed by a scheduler.
+    """
+    if (request_mb is None or sys.platform != "darwin" or limits.get("allocation_constrained")
+            or os.environ.get("SLURM_JOB_ID") or not limits.get("allocation_bytes")):
+        return None
+    return min(request_mb, 0.8 * limits["allocation_bytes"] / 1024**2)
+
+
 def denoise_image(image, method='none', params=None, *, return_diagnostics=False,
-                  cancel_event=None, memory_budget_mb=None):
+                  cancel_event=None, memory_budget_mb=None, allow_macos_reclaim=False):
     """Denoise one finite 2D frame, preserving input intensity units.
 
     Returns float32, or (float32 image, JSON-serializable diagnostics). Cancellation
     is checked before/after native calls; running native kernels cannot be stopped.
-    memory_budget_mb is a conservative working-memory limit, not a hard allocator cap.
+    memory_budget_mb limits the estimate, not actual allocations.
+    allow_macos_reclaim opts local CPU BM3D into a physical RAM ceiling
+    instead of the instantaneous availability check. Requires an explicit budget.
     """
     started = time.perf_counter()
     p = _parameters(method, params)
@@ -173,7 +188,14 @@ def denoise_image(image, method='none', params=None, *, return_diagnostics=False
     from .resources import detect_local_limits
     limits = detect_local_limits()
     available_mb = limits['memory_bytes'] * 0.8 / 1024**2
-    memory_budget_mb = min(memory_budget_mb, available_mb) if memory_budget_mb is not None else available_mb
+    local_budget = (macos_bm3d_budget_mb(memory_budget_mb, limits)
+                    if method == "bm3d_cpu" and allow_macos_reclaim else None)
+    if local_budget is not None:
+        memory_budget_mb = local_budget
+    elif memory_budget_mb is None:
+        memory_budget_mb = available_mb
+    else:
+        memory_budget_mb = min(memory_budget_mb, available_mb)
     estimated_bytes = _estimate_working_memory(a.shape, method, p, limits)
     if method == 'bm3d_cpu':
         from ._bm3d_worker import worker_overhead_bytes
@@ -189,6 +211,8 @@ def denoise_image(image, method='none', params=None, *, return_diagnostics=False
                 effective_params=p.copy(), sigma_input_units=None, sigma_estimation=None,
                 package_versions={'numpy': np.__version__}, estimated_memory_mb=estimated_bytes / 1024**2,
                 input_range=[lo, hi], cancellation='before_and_after_native_call')
+    if local_budget is not None:
+        diag.update(memory_budget_mb=local_budget, available_at_start_mb=limits["memory_bytes"] / 1024**2)
     if method == 'bm3d_cpu' and min(a.shape) < p['patch_size']:
         raise ValueError('BM3D image dimensions must be at least patch_size')
     if method == 'none' or hi == lo:
