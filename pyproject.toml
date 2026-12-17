@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neutron-imaging-tools"
-version = "0.2.5"
+version = "0.2.6"
 description = "Utilities for neutron radiography, tomography, filtering, normalization, and reconstruction workflows."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -14,15 +14,28 @@ dependencies = [
     "lmfit",
     "matplotlib",
     "numpy",
+    # OpenCV's medianBlur backs the default 3x3/5x5 outlier filter; without it
+    # filtering falls back to a much slower threaded SciPy median.
+    "opencv-python-headless",
+    "psutil",
     "scikit-image",
     "scipy",
     "tifffile",
+    "threadpoolctl",
     "tqdm",
 ]
 
 [project.optional-dependencies]
 fast = ["numba"]
+workflow = ["zarr>=3,<4"]
+advanced = ["algotom>=1.7", "bm3dornl>=0.12"]
+denoise = ["bm3dornl>=0.12"]
+denoise-gpu = ["bm3d-cupy"]
+stripe-gpu = ["cupy-cuda12x"]
 dev = ["pytest", "ruff"]
+
+[project.scripts]
+neutron-imaging-run = "neutron_imaging_tools.cli:main"
 
 [tool.pytest.ini_options]
 addopts = ["--disable-plugin-autoload"]

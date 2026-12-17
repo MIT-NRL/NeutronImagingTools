@@ -1,4 +1,4 @@
-{% set project = load_file_data("pyproject.toml") %}
+{% set project = load_file_data("../pyproject.toml", from_recipe_dir=True) %}
 {% set name = project["project"]["name"] %}
 {% set version = project["project"]["version"] %}
 
@@ -26,6 +26,10 @@ requirements:
     - lmfit
     - matplotlib
     - numpy
+    - opencv
+    - psutil
+    - threadpoolctl
+    - zarr >=3,<4
     - scikit-image
     - scipy
     - tifffile

@@ -13,7 +13,7 @@ from .alignment import shift_image
 from .filtering import remove_gammas
 from .io import _extract_first_float, _infer_tag_key_map, get_tiff_tags
 from .merging import combine_images
-from .normalization import minus_log, normalize, normalize_auto_background, normalize_dose, normalize_roi
+from .normalization import minus_log, normalize_for_processing, normalize_auto_background, normalize_dose, normalize_roi
 from .utils import bin_2d_array, bin_2d_array_fast
 
 
@@ -200,17 +200,19 @@ def import_radiography_tiff_groups(
         ``tif_tags`` (optional), and one list/array per requested metadata field.
     """
     data_dir = Path(data_dir)
-    if skip_files < 1:
+    if not isinstance(skip_files, (int, np.integer)) or skip_files < 1:
         raise ValueError("skip_files must be >= 1")
-    if file_workers < 1:
+    if not isinstance(file_workers, (int, np.integer)) or file_workers < 1:
         raise ValueError("file_workers must be >= 1")
+    if max_files is not None and (not isinstance(max_files, (int, np.integer)) or max_files < 1):
+        raise ValueError("max_files must be a positive integer or None")
 
     if include_parent_folder is None:
         include_parent_folder = recursive
 
     finder = data_dir.rglob if recursive else data_dir.glob
     candidate_files = sorted(
-        finder(file_pattern),
+        (file for file in finder(file_pattern) if file.is_file()),
         key=lambda file: _natural_sort_key(file.relative_to(data_dir).as_posix()),
     )[::skip_files]
     files = []
@@ -448,7 +450,7 @@ def _extract_group_images(image_data, label="image_data"):
         image_data = np.stack(image_data, axis=0)
 
     image_array = np.asarray(image_data)
-    if image_array.ndim not in (2, 3):
+    if image_array.ndim not in (2, 3) or any(length == 0 for length in image_array.shape):
         raise ValueError(f"{label} must be a 2D image, 3D stack, or group dict")
     return image_array
 
@@ -481,7 +483,12 @@ def _apply_gamma_filter(image, size=5, ncore=None, gamma_kwargs=None):
         gamma_kwargs["size"] = size
     if "ncore" not in gamma_kwargs:
         gamma_kwargs["ncore"] = ncore
-    return remove_gammas(image, **gamma_kwargs)
+    invalid = ~np.isfinite(image)
+    filtered = remove_gammas(image, **gamma_kwargs)
+    if np.any(invalid):
+        filtered = np.asarray(filtered, dtype=np.float32)
+        filtered[invalid] = np.nan
+    return filtered
 
 def _prepare_radiography_reference(
     reference,
@@ -506,7 +513,7 @@ def _prepare_radiography_reference(
         raise ValueError(f"{reference_name} gamma_stage must be 'before_combine' or 'after_combine'")
 
     reference_data = _extract_group_images(reference, label=reference_name)
-    if gamma_filter and reference_data.ndim == 3 and gamma_stage == "before_combine":
+    if gamma_filter and gamma_stage == "before_combine":
         reference_data = _apply_gamma_filter(
             reference_data,
             size=gamma_size,
@@ -597,7 +604,9 @@ def process_radiography_groups(
         Additional keyword arguments forwarded to ``remove_gammas`` for the sample images.
     white, dark : np.ndarray, list, or dict, optional
         White and dark references as a single 2D image, 3D stack, or importer group dict.
-        If both are omitted, normalization is skipped.
+        If both are omitted, normalization is skipped. With a white reference
+        and no dark reference, transmission is sample / white and processing
+        metadata records that dark correction was omitted.
     white_combine, dark_combine : str or callable or None, default None
         Combination methods for white and dark stacks. ``None`` inherits
         ``combine``, ensuring sample, white, and dark use matched processing.
@@ -619,7 +628,8 @@ def process_radiography_groups(
     roi_norm_function : callable or None, optional
         Function passed to ``normalize_roi``.
     dose_norm_window : dict or None, optional
-        If provided, apply ``normalize_dose`` using the processed white image.
+        If provided, match ROI statistics of dark-subtracted sample and white
+        counts before white normalization. The ROI must contain open beam.
     dose_norm_function : callable or None, optional
         Function passed to ``normalize_dose``.
     auto_background : bool, default False
@@ -642,10 +652,15 @@ def process_radiography_groups(
     Returns
     -------
     dict
-        Per-group processed images and copied metadata.
+        Per-group processed images and copied metadata, including
+        ``processing.dark_correction_applied`` and the normalization formula.
     """
     if gamma_stage not in ("before_combine", "after_combine"):
         raise ValueError("gamma_stage must be 'before_combine' or 'after_combine'")
+    if minus_log_clip_min is not None and (
+        not np.isfinite(minus_log_clip_min) or minus_log_clip_min <= 0
+    ):
+        raise ValueError("minus_log_clip_min must be positive and finite, or None")
 
     if not isinstance(grouped_data, dict) or len(grouped_data) == 0:
         raise ValueError("grouped_data must be a non-empty dict from import_radiography_tiff_groups")
@@ -703,9 +718,6 @@ def process_radiography_groups(
             "white must be provided when requesting transmission/attenuation output or additional normalization steps"
         )
 
-    if white_image is not None and dark_image is None:
-        dark_image = np.zeros_like(white_image, dtype=np.float32)
-
     if white_image is not None and dark_image is not None and white_image.shape != dark_image.shape:
         raise ValueError(
             f"white and dark must have matching shapes: {white_image.shape} vs {dark_image.shape}"
@@ -725,7 +737,7 @@ def process_radiography_groups(
         image_stack = _extract_group_images(group, label=f"group '{group_key}'")
         n_input_images = image_stack.shape[0] if image_stack.ndim == 3 else 1
 
-        if gamma_filter and image_stack.ndim == 3 and gamma_stage == "before_combine":
+        if gamma_filter and gamma_stage == "before_combine":
             image_stack = _apply_gamma_filter(
                 image_stack,
                 size=gamma_size,
@@ -769,6 +781,14 @@ def process_radiography_groups(
                 "filter_white": filter_white,
                 "filter_dark": filter_dark,
                 "normalized": bool(need_transmission),
+                "dark_correction_applied": bool(need_transmission and dark_image is not None),
+                "normalization_formula": (
+                    "(sample - dark) / (white - dark)"
+                    if dark_image is not None else "sample / white"
+                ) if need_transmission else None,
+                "dose_normalization": dose_norm_window is not None,
+                "dose_norm_window": dose_norm_window,
+                "dose_formula": "statistic(sample - dark) / statistic(white - dark)" if dose_norm_window is not None else None,
             },
         }
 
@@ -805,20 +825,23 @@ def process_radiography_groups(
                 raise ValueError(
                     f"white image shape {white_image.shape} does not match combined group shape {combined_image.shape} for group '{group_key}'"
                 )
-            if dark_image.shape != combined_image.shape:
+            if dark_image is not None and dark_image.shape != combined_image.shape:
                 raise ValueError(
                     f"dark image shape {dark_image.shape} does not match combined group shape {combined_image.shape} for group '{group_key}'"
                 )
 
-            transmission = normalize(combined_image, white_image, dark_image)
-
             if dose_norm_window is not None:
-                transmission = normalize_dose(
-                    transmission,
-                    white_image,
+                corrected_sample = combined_image if dark_image is None else combined_image - dark_image
+                corrected_white = white_image if dark_image is None else white_image - dark_image
+                corrected_sample = normalize_dose(
+                    corrected_sample,
+                    corrected_white,
                     dose_norm_window,
                     function=dose_norm_function,
                 )
+                transmission = normalize_for_processing(corrected_sample, corrected_white)
+            else:
+                transmission = normalize_for_processing(combined_image, white_image, dark_image)
 
             if roi_norm_window is not None:
                 transmission = normalize_roi(
@@ -838,8 +861,11 @@ def process_radiography_groups(
             if return_attenuation:
                 attenuation_input = transmission
                 if minus_log_clip_min is not None:
-                    attenuation_input = np.clip(attenuation_input, minus_log_clip_min, None)
-                entry["attenuation"] = minus_log(attenuation_input)
+                    attenuation_input = np.where(
+                        np.isfinite(attenuation_input),
+                        np.clip(attenuation_input.astype(np.float64), minus_log_clip_min, None), np.nan,
+                    )
+                entry["attenuation"] = np.asarray(minus_log(attenuation_input), dtype=np.float32)
 
         processed[group_key] = entry
 

@@ -87,10 +87,11 @@ def _min_of_smoothed_center(img, yx, half=180, sigma=5.0, subpixel=True, search_
     H, W = img.shape
 
     cy0, cx0 = int(round(y0)), int(round(x0))
-    r0 = max(0, cy0 - half)
-    r1 = min(H, cy0 + half + 1)
-    c0 = max(0, cx0 - half)
-    c1 = min(W, cx0 + half + 1)
+    half_y, half_x = (half, half) if np.isscalar(half) else half
+    r0 = max(0, cy0 - half_y)
+    r1 = min(H, cy0 + half_y + 1)
+    c0 = max(0, cx0 - half_x)
+    c1 = min(W, cx0 + half_x + 1)
 
     patch = img[r0:r1, c0:c1].astype(np.float32, copy=False)
     patch_s = gaussian_filter(patch, sigma=sigma)
@@ -388,6 +389,8 @@ def FlatShiftMinSmoothedFromCoordinates(
         Dark image used in normalization.
     half, smooth_sigma, subpixel : tuning params
         Same min-of-smoothed controls as InteractiveFlatShiftMinSmoothed.
+        ``half`` and ``smooth_sigma`` also accept (y, x) pairs for anisotropic
+        detector binning.
     search_radius : float, optional
         Limit the dark-spot search to within this many pixels of each seed
         coordinate. If omitted, search the full `half` window.

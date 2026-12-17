@@ -272,6 +272,7 @@ def test_prepare_tomography_data_exports_headless_diagnostics(
         "04_white_dark_normalized.png",
         "04_normalized_residual_outlier_check.png",
         "05_dose_normalization_projection.png",
+        "05_dose_normalization_sinogram.png",
         "05_dose_normalization.png",
         "06_stripe_removal_projection.png",
         "06_stripe_removal_sinogram.png",
@@ -311,6 +312,7 @@ def test_tomography_loader_forwards_progress_setting(monkeypatch):
         {
             "data_dir": ".",
             "show_progress": False,
+            "angles_deg": [0, 1],
         }
     )
 

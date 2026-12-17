@@ -133,6 +133,16 @@ def _resolve_backend(backend, size):
                     "OpenCV supports float32 median filtering only for "
                     "size 3 or 5; use backend='scipy' for larger windows"
                 )
+            return "scipy"
+        global _SCIPY_FALLBACK_WARNED
+        if not _SCIPY_FALLBACK_WARNED:
+            _SCIPY_FALLBACK_WARNED = True
+            warnings.warn(
+                "OpenCV (cv2) is not installed; outlier filtering uses the slower "
+                "threaded SciPy median. Install opencv for much faster 3x3/5x5 filtering.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
 
     return "scipy" if backend == "auto" else backend
 
@@ -152,41 +162,80 @@ def _finite_working_frame(frame):
     return working, nonfinite
 
 
-def _spatial_median(frame, size, backend):
+_SCIPY_FALLBACK_WARNED = False
+# Below this many pixels per band, thread start-up outweighs the gain.
+_MIN_BAND_PIXELS = 256 * 1024
+
+
+def _default_ncore():
+    import os
+
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _banded_median(frame, size, ncore):
+    """Bit-identical SciPy median filter evaluated in parallel row bands.
+
+    SciPy's ``rank_filter`` is single-threaded but releases the GIL. Each band
+    carries a ``size // 2`` row halo, so every output row sees exactly the
+    neighborhood of the serial call; outer bands keep the true image edge so
+    ``mode="reflect"`` boundary handling is unchanged.
+    """
+    height, width = frame.shape
+    workers = max(1, min(int(ncore), height // max(1, size),
+                         (height * width) // _MIN_BAND_PIXELS))
+    if workers <= 1:
+        return median_filter(frame, size=(size, size), mode="reflect")
+    from concurrent.futures import ThreadPoolExecutor
+
+    halo = size // 2
+    edges = np.linspace(0, height, workers + 1).astype(int)
+    output = np.empty_like(frame)
+
+    def band(index):
+        start, stop = int(edges[index]), int(edges[index + 1])
+        low, high = max(0, start - halo), min(height, stop + halo)
+        output[start:stop] = median_filter(
+            frame[low:high], size=(size, size), mode="reflect"
+        )[start - low:stop - low]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(band, range(workers)))
+    return output
+
+
+def _spatial_median(frame, size, backend, ncore=None):
     if backend == "opencv":
         import cv2
 
         return cv2.medianBlur(np.ascontiguousarray(frame), int(size))
-    return median_filter(frame, size=(size, size), mode="reflect")
+    return _banded_median(frame, size, _default_ncore() if ncore is None else ncore)
 
 
 def _tomopy_filter_frame(frame, size, dif, symmetric, ncore):
-    """Run TomoPy on ``(1, H, W)`` so filtering is spatially 5x5."""
+    """Apply TomoPy's ordered outlier passes without changing NumExpr threads."""
     try:
-        import tomopy as tp
+        import tomopy  # noqa: F401
     except ImportError as exc:
         raise ImportError(
             "The TomoPy backend requires tomopy. Install it with "
             "'conda install -c conda-forge tomopy'."
         ) from exc
 
-    stack = frame[None, ...]
-    filtered = tp.remove_outlier(
-        stack,
-        dif=float(dif),
-        size=int(size),
-        axis=0,
-        ncore=ncore,
-    )
+    workers = _default_ncore() if ncore is None else ncore
+    threshold = np.float32(dif)
+
+    def bright_pass(image):
+        median = _banded_median(image, size, workers)
+        return np.where(image - median >= threshold, median, image)
+
+    filtered = bright_pass(frame)
     if symmetric:
-        filtered = -tp.remove_outlier(
-            -filtered,
-            dif=float(dif),
-            size=int(size),
-            axis=0,
-            ncore=ncore,
-        )
-    return np.asarray(filtered[0], dtype=np.float32)
+        filtered = -bright_pass(-filtered)
+    return filtered
 
 
 def remove_outliers(
@@ -301,12 +350,12 @@ def remove_outliers(
                 ncore,
             )
             changed = (corrected != frame) | nonfinite
-            reference = _spatial_median(frame, size, "scipy")
+            reference = _spatial_median(frame, size, "scipy", ncore)
             residual = frame - reference
             bright = residual >= threshold
             dark = (residual <= -threshold) if symmetric else np.zeros_like(bright)
         else:
-            reference = _spatial_median(frame, size, backend_used)
+            reference = _spatial_median(frame, size, backend_used, ncore)
             residual = frame - reference
             bright = residual >= threshold
             dark = (residual <= -threshold) if symmetric else np.zeros_like(bright)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
+from threading import Lock
 
 import numpy as np
 from skimage import filters, measure
@@ -73,9 +75,7 @@ def bin_2d_array(arr, bin_size):
     return arr.reshape(new_m // bin_size_x, bin_size_x, new_n // bin_size_y, bin_size_y).mean(axis=(1, 3))
 
 
-_NUMBA_BIN2D_PARALLEL = None
 _NUMBA_MODULE = None
-_NUMBA_THREADS_SET = None
 
 try:
     import numba as _NUMBA_MODULE
@@ -83,55 +83,41 @@ except Exception:
     _NUMBA_MODULE = None
 
 
-def _get_numba_bin2d_parallel():
-    """
-    Lazily compile/load the parallel Numba kernel used by bin_2d_array_fast.
-    """
-    global _NUMBA_BIN2D_PARALLEL
-    if _NUMBA_BIN2D_PARALLEL is None:
-        if _NUMBA_MODULE is None:
-            return None
-        njit = _NUMBA_MODULE.njit
-        prange = _NUMBA_MODULE.prange
+if _NUMBA_MODULE is not None:
+    _prange = _NUMBA_MODULE.prange
 
-        @njit(cache=False, parallel=True)
-        def _bin2d_parallel(arr, bx, by):
-            m, n = arr.shape
-            new_m = (m // bx) * bx
-            new_n = (n // by) * by
-            out_m = new_m // bx
-            out_n = new_n // by
-            out = np.empty((out_m, out_n), dtype=np.float32)
-            inv = 1.0 / (bx * by)
+    def _bin2d_kernel(arr, bx, by):
+        m, n = arr.shape
+        out = np.empty((m // bx, n // by), dtype=np.float32)
+        inv = 1.0 / (bx * by)
+        for i in _prange(out.shape[0]):
+            for j in range(out.shape[1]):
+                total = 0.0
+                for di in range(bx):
+                    for dj in range(by):
+                        total += arr[i * bx + di, j * by + dj]
+                out[i, j] = total * inv
+        return out
 
-            for i in prange(out_m):
-                ii = i * bx
-                for j in range(out_n):
-                    jj = j * by
-                    s = 0.0
-                    for di in range(bx):
-                        for dj in range(by):
-                            s += arr[ii + di, jj + dj]
-                    out[i, j] = s * inv
-            return out
+    _bin2d_serial = _NUMBA_MODULE.njit(nogil=True)(_bin2d_kernel)
+    _bin2d_parallel = _NUMBA_MODULE.njit(nogil=True, parallel=True)(_bin2d_kernel)
+    _workqueue_lock = Lock()
 
-        _NUMBA_BIN2D_PARALLEL = _bin2d_parallel
-
-    return _NUMBA_BIN2D_PARALLEL
 
 def _set_numba_threads_if_needed(ncore):
     """
-    Set Numba thread count only when the requested value changes.
+    Set the calling thread's Numba mask when its requested value changes.
     """
-    global _NUMBA_THREADS_SET
     if _NUMBA_MODULE is None or ncore is None:
         return
     ncore = int(ncore)
     if ncore < 1:
         raise ValueError("ncore must be >= 1")
-    if _NUMBA_THREADS_SET != ncore:
+    # NUMBA_NUM_THREADS can be lower than Slurm's allocation. Numba fixes
+    # the pool size at import and rejects masks larger than that pool.
+    ncore = min(ncore, _NUMBA_MODULE.config.NUMBA_NUM_THREADS)
+    if _NUMBA_MODULE.get_num_threads() != ncore:
         _NUMBA_MODULE.set_num_threads(ncore)
-        _NUMBA_THREADS_SET = ncore
 
 def bin_2d_array_fast(arr, bin_size, ncore=None, out_dtype=np.float32):
     """
@@ -169,15 +155,25 @@ def bin_2d_array_fast(arr, bin_size, ncore=None, out_dtype=np.float32):
 
     a = arr[:new_m, :new_n]
 
-    # Fast path: parallel Numba kernel.
-    kernel = _get_numba_bin2d_parallel()
-    if kernel is not None:
-        _set_numba_threads_if_needed(ncore)
-        # Keep original dtype/layout to avoid unnecessary copies; Numba handles strided arrays.
-        try:
-            return kernel(a, bx, by)
-        except Exception:
-            pass
+    if ncore is not None and int(ncore) < 1:
+        raise ValueError("ncore must be >= 1")
+    if _NUMBA_MODULE is not None:
+        # One-thread file workers use a serial kernel that releases the GIL
+        # without entering Numba's parallel scheduler.
+        if ncore == 1 or _NUMBA_MODULE.config.NUMBA_NUM_THREADS == 1:
+            try:
+                return _bin2d_serial(a, bx, by)
+            except Exception:
+                pass
+        else:
+            _set_numba_threads_if_needed(ncore)
+            _NUMBA_MODULE.get_num_threads()  # Initializes the selected backend.
+            lock = _workqueue_lock if _NUMBA_MODULE.threading_layer() == "workqueue" else nullcontext()
+            try:
+                with lock:
+                    return _bin2d_parallel(a, bx, by)
+            except Exception:
+                pass
 
     # Fallback path: pure NumPy, still fully vectorized.
     if not a.flags.c_contiguous:

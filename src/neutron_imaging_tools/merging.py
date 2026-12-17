@@ -10,6 +10,7 @@ is not a box-filter width and does not directly blur the image.
 from __future__ import annotations
 
 from collections.abc import Callable
+import warnings
 
 import numpy as np
 from scipy.ndimage import maximum_filter, uniform_filter
@@ -21,6 +22,8 @@ MERGE_METHODS = ("mean", "median", "mad", "mad_adaptive")
 def _as_temporal_stack(images, axis=0):
     """Return ``images`` as an ``(N, H, W)`` array and flag a 2-D input."""
     image_array = np.asarray(images)
+    if image_array.size == 0:
+        raise ValueError("images must contain nonempty detector images")
     if image_array.ndim == 2:
         return image_array[None, ...], True
     if image_array.ndim != 3:
@@ -52,29 +55,40 @@ def _temporal_median_and_mad(stack, chunk_rows):
     for row_start in range(0, height, chunk_rows):
         row_stop = min(row_start + chunk_rows, height)
         block = np.asarray(stack[:, row_start:row_stop, :], dtype=np.float32)
-        block_median = np.median(block, axis=0).astype(np.float32)
-        temporal_median[row_start:row_stop] = block_median
-        temporal_mad[row_start:row_stop] = (
-            1.4826
-            * np.median(np.abs(block - block_median[None, :, :]), axis=0)
-        ).astype(np.float32)
+        finite = np.isfinite(block)
+        median = np.median if finite.all() else np.nanmedian
+        if not finite.all():
+            block = np.where(finite, block, np.nan)
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='All-NaN slice encountered', category=RuntimeWarning)
+            block_median = median(block, axis=0).astype(np.float32)
+            temporal_median[row_start:row_stop] = block_median
+            temporal_mad[row_start:row_stop] = (
+                1.4826 * median(np.abs(block - block_median[None, :, :]), axis=0)
+            ).astype(np.float32)
 
     return temporal_median, temporal_mad
 
 
 def _local_inverse_sd(frame, local_window, local_std_floor):
     """Return inverse local SD without spatially filtering output values."""
-    local_mean = uniform_filter(frame, size=local_window, mode="reflect")
-    local_mean_sq = uniform_filter(
-        np.square(frame), size=local_window, mode="reflect"
-    )
+    finite = np.isfinite(frame)
+    if finite.all():
+        local_mean = uniform_filter(frame, size=local_window, mode='reflect')
+        local_mean_sq = uniform_filter(np.square(frame), size=local_window, mode='reflect')
+    else:
+        support = uniform_filter(finite.astype(np.float32), size=local_window, mode='reflect')
+        values = np.where(finite, frame, 0.)
+        local_mean = np.divide(uniform_filter(values, size=local_window, mode='reflect'), support,
+                               out=np.zeros_like(frame), where=support > 0)
+        local_mean_sq = np.divide(uniform_filter(np.square(values), size=local_window, mode='reflect'), support,
+                                  out=np.zeros_like(frame), where=support > 0)
     local_variance = np.maximum(
         local_mean_sq - np.square(local_mean),
         0.0,
     )
-    return np.reciprocal(
-        np.maximum(np.sqrt(local_variance), local_std_floor)
-    )
+    weights = np.reciprocal(np.maximum(np.sqrt(local_variance), local_std_floor))
+    return np.where(finite, weights, 0.)
 
 
 def mad_average(
@@ -111,7 +125,7 @@ def mad_average(
                 "method": "mad",
                 "n_images": 1,
                 "rejected_fraction": 0.0,
-                "accepted_count": np.ones(output.shape, dtype=np.uint32),
+                "accepted_count": np.isfinite(output).astype(np.uint32),
             }
         return output
 
@@ -143,7 +157,7 @@ def mad_average(
             frame, local_window, local_std_floor
         )
         weights *= accepted
-        weighted_sum += weights * frame
+        weighted_sum += weights * np.where(accepted, frame, 0.)
         weight_sum += weights
         if accepted_count is not None:
             accepted_count += accepted
@@ -183,8 +197,12 @@ def mad_adaptive_average(
     local_std_floor=1e-6,
     chunk_rows=128,
     return_diagnostics=False,
+    noise_factor=None,
 ):
     """Combine repeated images with adaptive MAD rejection and edge guarding.
+
+    ``noise_factor`` may supply an externally calibrated global counting-noise
+    factor for exact blockwise merging; None estimates it from this image.
 
     This begins with the same temporal MAD rejection and inverse-local-SD
     weighting used by :func:`mad_average`. It then adds two safeguards:
@@ -198,7 +216,9 @@ def mad_adaptive_average(
     The temporal median always uses the same detector coordinate across
     exposures. Spatial neighborhoods only estimate weights and the edge mask;
     neighboring intensities are not mixed into the output. Consequently, the
-    5x5 default ``local_window`` is not a 5x5 spatial blur.
+    5x5 default ``local_window`` is not a 5x5 spatial blur. Nonfinite exposures
+    are omitted at their own detector pixel, with locally masked variance weights.
+    A pixel with no finite exposures remains NaN; no spatial replacement is made.
     """
     stack, was_2d = _as_temporal_stack(images, axis=axis)
     if was_2d or stack.shape[0] == 1:
@@ -211,7 +231,7 @@ def mad_adaptive_average(
                 "rejected_fraction": 0.0,
                 "edge_guard_fraction": 0.0,
                 "edge_guard_mask": zeros,
-                "accepted_count": np.ones(output.shape, dtype=np.uint32),
+                "accepted_count": np.isfinite(output).astype(np.uint32),
             }
         return output
 
@@ -236,11 +256,13 @@ def mad_adaptive_average(
         / sqrt_signal[::noise_sample_stride, ::noise_sample_stride]
     )
     valid_ratio = np.isfinite(sampled_ratio) & (sampled_ratio > 0)
-    noise_factor = (
-        float(np.median(sampled_ratio[valid_ratio]))
-        if np.any(valid_ratio)
-        else 1.0
-    )
+    if noise_factor is None:
+        noise_factor = (
+            float(np.median(sampled_ratio[valid_ratio]))
+            if np.any(valid_ratio) else 1.0
+        )
+    elif not np.isfinite(noise_factor) or noise_factor <= 0:
+        raise ValueError("noise_factor must be positive and finite")
     expected_noise = np.maximum(
         noise_factor * sqrt_signal, scale_floor
     ).astype(np.float32)
@@ -266,7 +288,7 @@ def mad_adaptive_average(
             frame, local_window, local_std_floor
         )
         weights *= accepted
-        weighted_sum += weights * frame
+        weighted_sum += weights * np.where(accepted, frame, 0.)
         weight_sum += weights
         if accepted_count is not None:
             accepted_count += accepted
@@ -279,7 +301,9 @@ def mad_adaptive_average(
         where=weight_sum > 0,
     ).astype(np.float32, copy=False)
 
-    gradient_y, gradient_x = np.gradient(temporal_median)
+    # A singleton detector dimension has no spatial derivative along that axis.
+    gradient_y = np.gradient(temporal_median, axis=0) if temporal_median.shape[0] > 1 else np.zeros_like(temporal_median)
+    gradient_x = np.gradient(temporal_median, axis=1) if temporal_median.shape[1] > 1 else np.zeros_like(temporal_median)
     gradient_magnitude = np.hypot(gradient_y, gradient_x)
     structural_edge = gradient_magnitude > edge_threshold_sigma * rejection_scale
     temporally_unstable = temporal_mad > instability_ratio * expected_noise
