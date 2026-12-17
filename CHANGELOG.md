@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.7 - 2026-12-17
+
+- Share a local memory budget across imaging workflows, the launcher and its
+  workers. Keep scheduler and low-memory safeguards in effect.
+- Pass the remaining working allowance to denoisers so they can use the
+  planned memory without charging the same image buffers twice.
+- Read the Conda package name and version from the project metadata relative
+  to the recipe directory.
+
 ## 0.2.5 - 2026-08-05
 
 - Added an optional TIFF-loading progress switch and forwarded it through the
