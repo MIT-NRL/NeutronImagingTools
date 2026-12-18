@@ -21,6 +21,8 @@ from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 import numpy as np
 
+from .tiff_fields import is_selector
+
 SCHEMA = "neutron-imaging-tools/workflow-v1"
 STAGE_SCHEMA = "neutron-imaging-tools/stage-v1"
 RAW_FILTER_SCOPE = "projections_white_dark_after_merge"
@@ -30,6 +32,8 @@ ANGLE_FIELDS = (
     "SampleTheta1_RVAL",
     "SampleTheta2_VAL",
     "SampleTheta2_RVAL",
+    "SampleTheta3_VAL",
+    "SampleTheta3_RVAL",
     "SampleTheta_VAL",
     "SampleTheta_RVAL",
     "RotationAngle",
@@ -179,19 +183,26 @@ def _validate_preparation(prep):
         defaults = {"method": "defect_minimum", "projection_index": 0,
                     "half": 180, "smooth_sigma": 5.0, "subpixel": True,
                     "shift_mode": "fourier"}
-        if not isinstance(alignment, dict) or set(alignment) - set(defaults) - {"points_yx"}:
+        if not isinstance(alignment, dict) or set(alignment) - set(defaults) - {"points_yx", "tilt"}:
             raise ValueError("preparation.white_alignment has unsupported options")
         alignment = {**defaults, **alignment}
         points = alignment.get("points_yx")
-        if (not isinstance(points, list) or not points or any(
+        if (not isinstance(points, list) or (not points and alignment["method"] != "grid") or any(
             not isinstance(point, list) or len(point) != 2 or any(
                 not isinstance(v, (int, float)) or isinstance(v, bool)
                 or not np.isfinite(v) or v < 0 for v in point
             ) for point in points
         )):
             raise ValueError("white_alignment.points_yx must be nonempty finite nonnegative [y,x] points")
-        if alignment["method"] != "defect_minimum" or alignment["shift_mode"] != "fourier":
-            raise ValueError("white_alignment requires defect_minimum and fourier shift_mode")
+        if alignment["method"] not in ("defect_minimum", "grid", "patch", "minimum"):
+            raise ValueError("Unknown white-field registration method")
+        if not isinstance(alignment.get("tilt", False), bool):
+            raise ValueError("white_alignment.tilt must be boolean")
+        tilt = alignment.get("tilt", False)
+        if tilt and alignment["method"] != "grid" and len(points) < 2:
+            raise ValueError("Tilt correction needs two or more separated spots or the automatic grid")
+        if alignment["shift_mode"] != ("affine" if tilt else "fourier"):
+            raise ValueError("Use affine interpolation for tilt and fourier for translation")
         if not integer(alignment["projection_index"], 0):
             raise ValueError("white_alignment.projection_index must be a nonnegative integer")
         if not integer(alignment["half"]) or not positive(alignment["smooth_sigma"]):
@@ -467,7 +478,8 @@ def validate_recipe(recipe):
         )
     ):
         raise ValueError("input.angles_deg must be finite numeric angles")
-    if result["input"].get("angle_key", "auto") not in ("auto", *ANGLE_FIELDS):
+    angle_key = result["input"].get("angle_key", "auto")
+    if angle_key not in ("auto", *ANGLE_FIELDS) and not is_selector(angle_key):
         raise ValueError("input.angle_key must be auto or a recognized rotation field")
     if not isinstance(result["input"].get("angle_unwrap", False), bool):
         raise ValueError("input.angle_unwrap must be a boolean")
@@ -1318,12 +1330,15 @@ class StageWriter:
             self.abort()
             raise
 
+    def _create_group(self, zarr):
+        return zarr.open_group(str(self.temporary_path), mode="w", zarr_format=3)
+
     def _initialize(self, arrays):
         zarr, ZstdCodec = _zarr()
         if self._zip is not None:
             self.group = zarr.open_group(self._zip, mode="a", zarr_format=3)
         else:
-            self.group = zarr.open_group(str(self.temporary_path), mode="w", zarr_format=3)
+            self.group = self._create_group(zarr)
         self.arrays = self.group
         self.group.attrs.update(
             {
@@ -1417,6 +1432,9 @@ class StageWriter:
         manifest["identity"] = _identity(manifest)
         manifest["complete"] = True
         self.group.attrs.update({"identity": manifest["identity"], "complete": True})
+        return self._publish(manifest)
+
+    def _publish(self, manifest):
         record = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
         if self.archive:
             self._zip.close()

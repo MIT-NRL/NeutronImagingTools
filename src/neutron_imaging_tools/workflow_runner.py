@@ -226,8 +226,11 @@ def _check_working_memory(estimated_bytes, budget_gb, operation):
 
 
 def tiff_metadata(path, angle_key=None):
-    """Read explicit ORNL motor labels; never infer an angle from an arbitrary tag."""
-    if angle_key not in (None, "auto", *ANGLE_FIELDS):
+    """Use known motor labels or an explicitly selected numeric TIFF field."""
+    from .tiff_fields import is_selector, selected_field
+
+    custom = is_selector(angle_key)
+    if not custom and angle_key not in (None, "auto", *ANGLE_FIELDS):
         raise ValueError(f"Unsupported angle_key: {angle_key!r}")
     result = {"angle_fields": {}}
     with tifffile.TiffFile(path) as image:
@@ -255,8 +258,12 @@ def tiff_metadata(path, angle_key=None):
                     else:
                         result[key] = found
                     break
+        if custom:
+            field = selected_field(image.pages[0], angle_key)
+            if field is not None:
+                result["angle_fields"][angle_key] = field.number
         # Preserve the original auto priority before considering readbacks or
-        # the second rotation stage. Explicit selection never falls back.
+        # additional rotation stages. Explicit selection never falls back.
         priority = (
             "SampleTheta1_VAL",
             "SampleTheta_VAL",
@@ -265,6 +272,8 @@ def tiff_metadata(path, angle_key=None):
             "SampleTheta2_VAL",
             "SampleTheta2_RVAL",
             "SampleTheta_RVAL",
+            "SampleTheta3_VAL",
+            "SampleTheta3_RVAL",
         )
         selected = (
             next((key for key in priority if key in result["angle_fields"]), None)
@@ -516,6 +525,10 @@ def _inherit_preparation_stage(store, name, metadata, parent, siblings):
 
 def _existing(store, name, metadata, parent, resume, *, siblings=()):
     if not store.stage_path(name).exists():
+        if resume and getattr(store, "ram_source", None) is not None:
+            cached = store.ram_source.transfer(store, name, metadata, parent)
+            if cached is not None:
+                return cached
         return _inherit_preparation_stage(store, name, metadata, parent, siblings) if resume and siblings else None
     if not resume:
         raise FileExistsError(
@@ -753,6 +766,22 @@ def _check_reference_support(refs, height, raw_filter, cancel_event):
     )
 
 
+def register_white(projection, white, alignment, points, loaded_half, loaded_sigma, bins):
+    """Apply the same registration to a preview and its saved reference."""
+    if alignment["method"] == "defect_minimum" and not alignment.get("tilt"):
+        aligned, delta = _aligned_white(projection, white, alignment, points, loaded_half, loaded_sigma)
+        return aligned, delta, {}
+    from .registration import register
+
+    if alignment.get("tilt") and bins[0] != bins[1]:
+        raise ValueError("Use equal X and Y binning to measure white-field tilt.")
+    options = dict(alignment, half=max(loaded_half), smooth_sigma=max(loaded_sigma))
+    if options["method"] == "defect_minimum":
+        options["method"] = "minimum"
+    aligned, result = register(white, projection, np.floor(points).astype(int).tolist(), options)
+    return aligned, np.asarray(result["white_shift_yx_pixels"]), result
+
+
 def _aligned_white(projection, white, alignment, points, loaded_half, loaded_sigma):
     from .alignment import FlatShiftMinSmoothedFromCoordinates, shift_image
 
@@ -865,13 +894,14 @@ def _write_striped_rows(writer, group, settings, budget_gb, progress, cancel_eve
 
 @_locked_run
 @_budgeted
-def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, progress=None, cancel_event=None):
+def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, progress=None, cancel_event=None,
+                   ram_store=None, ram_source=None):
     """Prepare bounded-memory transmission, optionally stopping at a committed checkpoint."""
     from .advanced import preprocess_projections
     from .checkpoint_retention import read_retention
 
     recipe = validate_recipe(recipe)
-    if through not in ("references", "raw_filtered", "flat_corrected", "normalized", "filtered", "striped", "preprocessed"):
+    if through not in ("merged", "references", "references_aligned", "raw_filtered", "flat_corrected", "normalized", "filtered", "striped", "preprocessed"):
         raise ValueError(f"Unknown tomography preparation boundary: {through}")
     prep = recipe["preparation"]
     raw_options = outlier_options(prep["outliers"])
@@ -900,12 +930,15 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         recipe["input"]["white_files"],
         recipe["input"]["dark_files"],
     )
-    if not white_files or not dark_files:
-        raise ValueError(
-            "Tomography requires both white and dark fields. Dark-optional normalization is radiography only."
-        )
-    store = StageStore(Path(run_dir) / "checkpoints")
-    siblings = _preparation_reuse_sources(run_dir) if resume else ()
+    if not white_files:
+        raise ValueError("Tomography requires white fields for normalization.")
+    if not dark_files:
+        _emit(progress, 0, "White-only normalization · no dark correction")
+    store = ram_store if ram_store is not None else StageStore(Path(run_dir) / "checkpoints")
+    if ram_source is not None:
+        store.ram_source = ram_source
+        store.ram_callbacks = progress, cancel_event
+    siblings = _preparation_reuse_sources(run_dir) if resume and ram_store is None else ()
     shape = tiff_metadata(files[0])["shape"]
     crop, (h, w) = _geometry(recipe, shape)
     bins = recipe["loading"]["binning"]
@@ -917,9 +950,11 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         )
         check_preparation_memory(estimate, budget_gb, operation)
 
-    alignment = prep.get("white_alignment")
-    references_only = through in ("references", "raw_filtered")
-    needs_projection_payloads = through != "references" or alignment is not None
+    alignment = None if through == "merged" else prep.get("white_alignment")
+    if through == "references_aligned" and alignment is None:
+        raise ValueError("Enable white-field alignment before saving aligned references")
+    references_only = through in ("merged", "references", "references_aligned", "raw_filtered")
+    needs_projection_payloads = through not in ("merged", "references") or alignment is not None
     needs_angles = not references_only and through != "flat_corrected"
     angles, angle_origin = _angles(recipe, files, indices) if needs_angles else (None, None)
     if needs_angles and prep["dose_roi"] is not None:
@@ -981,6 +1016,9 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         "reference_method": recipe["preparation"]["reference_method"],
         "axes": ["row", "column"],
     }
+    if not dark_files:
+        ref_meta["dark_correction_applied"] = False
+        ref_meta["dark_reference"] = "zero offset (no dark files)"
     if prep["reference_params"]:
         ref_meta["reference_params"] = prep["reference_params"]
     reference_specs = {
@@ -1011,6 +1049,14 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         )
         try:
             for role, paths in [("white", white_files), ("dark", dark_files)]:
+                if role == "dark" and not paths:
+                    # Maintain the checkpoint layout for row-wise normalization and alignment.
+                    for start in range(0, h, REFERENCE_ROWS):
+                        _cancel(cancel_event)
+                        stop = min(h, start + REFERENCE_ROWS)
+                        writer.write_block(role, (slice(start, stop), slice(None)),
+                                           np.zeros((stop - start, w), np.float32))
+                    continue
                 halo = max(reference_options.get("local_window", 5) // 2,
                            reference_options.get("edge_guard_size", 11) // 2 + 1)
                 tile_bytes = (min(h, REFERENCE_ROWS + 2 * halo) * w
@@ -1037,6 +1083,8 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
             writer.abort()
             raise
         refs = store.open_stage("references")
+    if through == "merged":
+        return finish_step("references")
     normalized_options = outlier_options(prep["normalized_outliers"])
     reference_parent = "references"
     if raw_options["enabled"]:
@@ -1044,6 +1092,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         # field used in normalization. Auto thresholds belong to each role's
         # own noise scale; dark fields must not inherit a projection threshold.
         reference_metadata = {
+            **({"dark_correction_applied": False} if not dark_files else {}),
             "outliers": raw_options,
             "raw_filter_scope": RAW_FILTER_SCOPE,
             "domain": "raw_counts",
@@ -1067,6 +1116,9 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
                 for role in ("white", "dark"):
                     _cancel(cancel_event)
                     plane = np.asarray(refs[role])
+                    if role == "dark" and not dark_files:
+                        writer.write_block(role, Ellipsis, plane)
+                        continue
                     dif, calibration = _calibrate_filter(
                         lambda _i: plane, 1, (h, w), raw_options, cancel_event
                     )
@@ -1158,7 +1210,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
     raw_calibrated = False
     alignment_result = None
     if alignment is not None:
-        points = np.asarray(alignment["points_yx"], dtype=float) / np.asarray(bins)
+        points = np.asarray(alignment["points_yx"], dtype=float).reshape(-1, 2) / np.asarray(bins)
         if alignment["projection_index"] >= len(files):
             raise ValueError("white_alignment.projection_index exceeds selected projections")
         if np.any(points >= np.asarray((h, w))):
@@ -1166,6 +1218,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
         loaded_half = [max(1, int(np.ceil(alignment["half"] / b))) for b in bins]
         loaded_sigma = [alignment["smooth_sigma"] / b for b in bins]
         alignment_metadata = {
+            **({"dark_correction_applied": False} if not dark_files else {}),
             "white_alignment": alignment,
             "projection_sources": hashes[:len(files)],
             "projection_outliers": raw_options,
@@ -1196,10 +1249,11 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
                 if raw_options["enabled"]:
                     projection, _ = _filter_frame(projection, raw_options, raw_dif, ncore)
             white_plane = np.asarray(refs["white"])
-            white_aligned, dy_dx = _aligned_white(
-                projection, white_plane, alignment, points, loaded_half, loaded_sigma,
+            white_aligned, dy_dx, registration = register_white(
+                projection, white_plane, alignment, points, loaded_half, loaded_sigma, bins,
             )
             alignment_result = {
+                **registration,
                 "dy_dx_loaded": dy_dx.tolist(),
                 "dy_dx_native": (dy_dx * bins).tolist(),
                 "projection_index": index, "projection_source": hashes[index],
@@ -1225,7 +1279,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
     flat_metadata = {
         **source_meta,
         "outliers": raw_options if raw_options["enabled"] else prep["outliers"],
-        "normalization": "(sample-dark)/(white-dark)",
+        "normalization": "(sample-dark)/(white-dark)" if dark_files else "sample/white",
         "normalization_policy": NORMALIZATION_POLICY,
         "axes": ["angle", "row", "column"],
     }
@@ -1428,7 +1482,9 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
     # requested. Keep compatibility with fused preprocessed checkpoints.
     final_path = store.stage_path("preprocessed")
     striped_path = store.stage_path("striped")
-    use_striped = striped_path.exists() and (
+    use_striped = (striped_path.exists() or (
+        ram_source is not None and "striped" in ram_source.stages and not final_path.exists()
+    )) and (
         not final_path.exists()
         or store.manifest("preprocessed")["parent"] == store.manifest("striped")["identity"]
     )
@@ -1520,6 +1576,8 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
             writer.abort()
             raise
         preprocessed = store.open_stage("preprocessed")
+    if ram_store is not None:
+        return finish_step("preprocessed")
     _prepared_attenuation(
         store, recipe, preprocessed, resume,
         lambda fraction, message: _emit(progress, 0.98 + 0.01 * fraction, message),

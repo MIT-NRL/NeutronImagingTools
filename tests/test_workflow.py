@@ -335,7 +335,7 @@ def test_tampered_manifest_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("section,key,value", [
-    ("input", "angle_key", "SampleTheta3_VAL"), ("input", "angle_scale", 0),
+    ("input", "angle_key", "SampleTheta4_VAL"), ("input", "angle_scale", 0),
     ("input", "angle_scale", True), ("input", "angle_offset_deg", float("inf")),
     ("geometry", "pixel_height_mm", 0), ("geometry", "pitch_deg", 1),
     ("geometry", "roll_deg", 90), ("geometry", "estimator", "unknown"),

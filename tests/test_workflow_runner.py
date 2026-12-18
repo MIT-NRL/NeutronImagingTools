@@ -295,7 +295,7 @@ def test_implicit_shared_calibration_can_reconstruct_from_explicit_checkpoint(re
         runner.attenuation_stage(recipe, tmp_path)
 
 
-def test_prepare_rejects_scientific_mismatch_and_missing_dark(recipe, tmp_path):
+def test_prepare_rejects_scientific_mismatch_and_missing_white(recipe, tmp_path):
     run_dir = tmp_path / "run"
     runner.prepare_recipe(recipe, run_dir=run_dir)
     changed = copy.deepcopy(recipe)
@@ -304,9 +304,22 @@ def test_prepare_rejects_scientific_mismatch_and_missing_dark(recipe, tmp_path):
         runner.prepare_recipe(changed, run_dir=run_dir)
     with pytest.raises(FileExistsError):
         runner.prepare_recipe(recipe, run_dir=run_dir, resume=False)
-    changed["input"]["dark_files"] = []
-    with pytest.raises(ValueError, match="dark"):
-        runner.prepare_recipe(changed, run_dir=tmp_path / "missing-dark")
+    changed["input"]["white_files"] = []
+    with pytest.raises(ValueError, match="white"):
+        runner.prepare_recipe(changed, run_dir=tmp_path / "missing-white")
+
+
+@pytest.mark.parametrize("filter_raw", [False, True])
+def test_prepare_white_only(recipe, tmp_path, filter_raw):
+    recipe["input"]["dark_files"] = []
+    recipe["preparation"]["outliers"]["enabled"] = filter_raw
+    run_dir = tmp_path / "white-only"
+    runner.prepare_recipe(recipe, run_dir=run_dir)
+    store = StageStore(run_dir / "checkpoints")
+    assert store.manifest("references")["metadata"]["dark_correction_applied"] is False
+    assert store.manifest("normalized")["metadata"]["normalization"] == "sample/white"
+    np.testing.assert_allclose(store.open_stage("normalized")["projections"][0], 30 / 110)
+    runner.prepare_recipe(recipe, run_dir=run_dir)
 
 
 def test_prepare_memory_budget_rejects_before_decoding_acquisition(
@@ -862,6 +875,7 @@ def test_rotation_stage_fields_explicit_readback_and_transform(recipe, tmp_path)
             description=(
                 f"SampleTheta1_VAL={i * 60}; SampleTheta1_RVAL={i * 60 + 0.1}; "
                 f"SampleTheta2_VAL={i * 20}; SampleTheta2_RVAL={i * 20 + 0.2}; "
+                f"SampleTheta3_VAL={i * 10}; SampleTheta3_RVAL={i * 10 + 0.3}; "
                 "SampleTheta_VAL=123; SampleTheta_RVAL=124; RotationAngle=125"
             ),
         )
@@ -896,7 +910,7 @@ def test_explicit_angle_field_missing_never_falls_back(recipe, tmp_path):
     with pytest.raises(ValueError, match="angle metadata"):
         runner.prepare_recipe(recipe, run_dir=tmp_path / "missing-readback")
     with pytest.raises(ValueError, match="angle_key"):
-        runner.tiff_metadata(recipe["input"]["projection_files"][0], "SampleTheta3_VAL")
+        runner.tiff_metadata(recipe["input"]["projection_files"][0], "SampleTheta4_VAL")
 
 
 @pytest.mark.parametrize("manual", [[0, 30, 60, 90, 120, 150], [0, 60, 120]])

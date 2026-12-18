@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.8 - 2026-12-18
+
+- Support named TIFF fields, shared white-field registration and tomography
+  preparation without dark fields.
+- Separate reference merging from raw filtering and reuse completed RAM
+  stages during the handoff to disk for geometry and reconstruction.
+
 ## 0.2.7 - 2026-12-17
 
 - Share a local memory budget across imaging workflows, the launcher and its
