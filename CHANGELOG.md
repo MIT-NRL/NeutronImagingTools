@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9 - 2026-12-18
+
+- Fit five rigid pose parameters per parallel-beam projection with optional
+  bounds from cylindrical wall tracking. Install the fast extra for fitting.
+- Reuse registered transmission geometry in LEAP reconstruction and compatible
+  TomoPy trials. Export pitch-free fits to HDF5 with h5py.
+- Preserve native prepared attenuation and separate motion-corrected caches.
+
 ## 0.2.8 - 2026-12-18
 
 - Support named TIFF fields, shared white-field registration and tomography

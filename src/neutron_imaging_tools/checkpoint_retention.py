@@ -91,7 +91,7 @@ def _tree_sizes(path, *, excluded=(), cancel_event=None):
         return 0, 0
     if path.is_file():
         info = path.stat()
-        size = info.st_blocks * 512
+        size = getattr(info, "st_blocks", (info.st_size + 511) // 512) * 512
         return size, size if info.st_nlink == 1 else 0
     from .workflow_runner import _cancel
 

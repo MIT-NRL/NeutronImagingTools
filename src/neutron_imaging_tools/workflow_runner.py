@@ -1592,7 +1592,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
 
 def _resamples_projections(recipe):
     geo = recipe["geometry"]
-    return geo["correction"] == "resample" and abs(geo["roll_deg"]) > 1e-12
+    return "rigid_alignment" not in geo and geo["correction"] == "resample" and abs(geo["roll_deg"]) > 1e-12
 
 
 def _geometry_attenuation_name(recipe):
@@ -1603,7 +1603,7 @@ def _geometry_attenuation_name(recipe):
 
 
 def _attenuation_name(recipe):
-    if _resamples_projections(recipe):
+    if _resamples_projections(recipe) or {"motion_shift_px","rigid_alignment"} & recipe["geometry"].keys():
         return _geometry_attenuation_name(recipe)
     return PREPARED_ATTENUATION
 
@@ -1664,7 +1664,12 @@ def attenuation_stage(
     resample = _resamples_projections(recipe)
     name = _attenuation_name(recipe)
     cached = store.stage_path(name).exists()
-    if cached:
+    fit = recipe["geometry"].get("rigid_alignment")
+    if fit:
+        _emit(progress, 0, "Opening rigid alignment..." if cached else "Registering detector images...")
+    elif "motion_shift_px" in recipe["geometry"]:
+        _emit(progress, 0, "Opening motion correction..." if cached else "Applying horizontal motion correction...")
+    elif cached:
         _emit(progress, 0, "Opening saved deskewed attenuation checkpoint…" if resample
               else "Opening saved attenuation checkpoint…")
     elif resample:
@@ -1673,9 +1678,10 @@ def attenuation_stage(
         _emit(progress, 0, "Building the missing prepared attenuation checkpoint…")
     source = store.open_stage(
         "preprocessed",
-        verify_data=verify_transmission or resample or not store.stage_path(PREPARED_ATTENUATION).exists(),
+        verify_data=verify_transmission or resample or (fit is not None and not cached) or not store.stage_path(PREPARED_ATTENUATION).exists(),
     )
-    if not resample:
+    shifts = recipe["geometry"].get("motion_shift_px")
+    if not resample and shifts is None and not fit:
         return _prepared_attenuation(
             store, recipe, source, resume, progress, cancel_event
         )
@@ -1690,6 +1696,9 @@ def attenuation_stage(
         "axes": ["angle", "row", "column"],
         "source_shape": [n, h, w],
     }
+    if fit:
+        from .rigid_geometry import check_source
+        check_source(fit,source,geo)
     if cached:
         recorded = store.manifest(name)["metadata"]
         for key in ("effective_geometry", "crop_offset", "output_shape"):
@@ -1698,6 +1707,19 @@ def attenuation_stage(
 
     budget_gb = recipe["execution"]["memory_gb"]
     _check_working_memory(h * w * 48, budget_gb, "Attenuation resampling")
+
+    if fit:
+        metadata.update(effective_geometry={**geo,"roll_deg":0.}, crop_offset=[0,0], output_shape=[n,h,w])
+        return _write_attenuation(store,name,source,metadata,budget_gb,progress,cancel_event)
+
+    if shifts is not None:
+        if len(shifts) != n or max(map(abs, shifts)) >= w:
+            raise ValueError("Expected one horizontal shift per projection, smaller than detector width")
+        if not resample:
+            metadata.update(effective_geometry=geo, crop_offset=[0, 0], output_shape=[n, h, w])
+            return _write_attenuation(
+                store, name, source, metadata, budget_gb, progress, cancel_event
+            )
 
     def deskew(plane):
         return correct_detector_roll(
@@ -1727,7 +1749,8 @@ def _write_attenuation(store, name, source, metadata, budget_gb, progress, cance
     data = source["projections"]
     n, h, w = data.shape
     _, out_height, out_width = metadata["output_shape"]
-    workspace = h * w * 48 if deskew is not None else preparation_working_bytes("attenuation", (h, w))
+    fit = metadata.get("geometry", {}).get("rigid_alignment")
+    workspace = h*w*48 if deskew is not None or fit else preparation_working_bytes("attenuation", (h, w))
     if deskew is None:
         _check_working_memory(workspace, budget_gb, "Attenuation preparation")
     specs = {
@@ -1738,12 +1761,27 @@ def _write_attenuation(store, name, source, metadata, budget_gb, progress, cance
     }
     writer = _writer(store, name, specs, metadata, "preprocessed", cancel_event)
     try:
-        writer.write_block("angles_deg", Ellipsis, np.asarray(source["angles_deg"]))
+        angles = np.asarray(source["angles_deg"])
+        if fit:
+            angles = angles + np.asarray(fit["poses"])[:,2]
+        writer.write_block("angles_deg", Ellipsis, angles)
         workers = _frame_workers(workspace, budget_gb, n)
 
         def convert(i):
             _cancel(cancel_event)
             plane = np.asarray(data[i : i + 1])
+            if fit:
+                from .rigid_geometry import register_detector
+                plane = register_detector(plane[0],fit,i)[None]
+            shifts = metadata.get("geometry", {}).get("motion_shift_px")
+            if shifts is not None:
+                # Positive displacement moves features right. Fill exposed detector
+                # edges with open beam before the usual roll and log operations.
+                import cv2
+                transform = np.array([[1, 0, shifts[i]], [0, 1, 0]], dtype=np.float32)
+                plane = cv2.warpAffine(
+                    plane[0], transform, (w, h), flags=cv2.INTER_LINEAR, borderValue=1.0
+                )[None]
             if deskew is not None:
                 plane, info = deskew(plane)
                 if (plane.shape[1:] != (out_height, out_width)
@@ -1807,7 +1845,7 @@ def _leap_setup(recipe, run_dir, group):
         )
     model = create_leap_model(
         group["projections"],
-        np.asarray(group["angles_deg"]),
+        np.asarray(geo["rigid_alignment"]["angles_deg"] if "rigid_alignment" in geo else group["angles_deg"]),
         pixel_height=geo.get("pixel_height_mm", geo["pixel_size_mm"]),
         pixel_width=geo["pixel_size_mm"],
         center_col=center_col,
@@ -1818,6 +1856,8 @@ def _leap_setup(recipe, run_dir, group):
         center_col=center_col,
         tilt_degrees=geo["roll_deg"] if abs(geo["roll_deg"]) > 1e-12 else None,
     )
+    if "rigid_alignment" in geo:
+        model._rigid_poses = np.asarray(geo["rigid_alignment"]["poses"],float)
     return model, info
 
 
@@ -1849,7 +1889,10 @@ def preview_recipe(recipe, run_dir, rows, *, progress=None, cancel_event=None, c
         raise ValueError("Preview slab must contain consecutive rows in order")
     backend = recipe["reconstruction"]["backend"].lower()
     geometry = recipe["geometry"]
-    if backend == "tomopy" and geometry["correction"] != "resample" and abs(geometry["roll_deg"]) > 1e-12:
+    fit = geometry.get("rigid_alignment")
+    if backend == "tomopy" and fit and np.any(np.asarray(fit["poses"])[:,3]):
+        raise ValueError("TomoPy cannot model out-of-plane tilt. Fit with pitch disabled or use LEAP.")
+    if backend == "tomopy" and not fit and geometry["correction"] != "resample" and abs(geometry["roll_deg"]) > 1e-12:
         raise ValueError("For a nonzero roll in TomoPy trials, select Resample projections on the Geometry tab.")
     group = attenuation_stage(
         recipe, run_dir, progress=lambda fraction, message: _emit(progress, 0.10 * fraction, message),

@@ -2028,6 +2028,16 @@ def reconstruct_leap_chunk(
     chunk_model.set_offsetZ(chunk_model.get_offsetZ() + z[expanded_start] - chunk_model.get_z0())
 
     row_range = chunk_model.rowRangeNeededForBackprojection()
+    poses = getattr(model,"_rigid_poses",None)
+    if poses is not None:
+        # Bound vertical support lost to the difference between tilted and
+        # nominal rays. Include the diagonal of the square transverse grid.
+        angle = np.deg2rad(np.max(np.abs(poses[:,3])))
+        radial = model.get_voxelWidth()*np.hypot(model.get_numX(),model.get_numY())/2
+        extra = int(np.ceil((np.sin(angle)*radial+(1-np.cos(angle))*np.max(np.abs(z)))
+                            / model.get_pixelHeight()))+2
+        row_range = np.array([max(0,int(row_range[0])-extra),
+                              min(projections.shape[1]-1,int(row_range[1])+extra)],dtype=np.int32)
     if host_memory_budget_gb is not None:
         from .preparation_memory import GIB, preparation_available_bytes
 
@@ -2053,7 +2063,11 @@ def reconstruct_leap_chunk(
 
     update(0.05, "Initializing with LEAP FBP" if refine else "Running LEAP FBP")
     recon_chunk = chunk_model.allocate_volume()
-    recon_chunk = chunk_model.FBP(proj_chunk, recon_chunk)
+    if poses is None:
+        recon_chunk = chunk_model.FBP(proj_chunk, recon_chunk)
+    else:
+        from .rigid_geometry import rigid_fbp
+        recon_chunk = rigid_fbp(chunk_model,proj_chunk,recon_chunk,poses)
     check_canceled()
     fbp_recon = recon_chunk.copy() if keep_fbp else None
     fbp_preview = None

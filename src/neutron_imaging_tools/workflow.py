@@ -406,7 +406,7 @@ def validate_recipe(recipe):
             "angle_offset_deg",
             "angle_unwrap",
         },
-        "geometry": {"pixel_height_mm", "center_row", "pitch_deg"},
+        "geometry": {"pixel_height_mm", "center_row", "pitch_deg", "motion_shift_px", "rigid_alignment"},
         "preparation": {"raw_filter_scope"},
         "reconstruction": {"xy_crop"},
         "execution": {"gpu_type"},
@@ -502,6 +502,16 @@ def validate_recipe(recipe):
         "Vo Fourier consistency": "vo",
         "Learned center picker": "learned",
     }.get(geometry["estimator"], geometry["estimator"])
+    if "rigid_alignment" in geometry:
+        from .rigid_geometry import validate_alignment
+        validate_alignment(geometry["rigid_alignment"])
+        if "motion_shift_px" in geometry:
+            raise ValueError("Use one motion model per reconstruction")
+    if "motion_shift_px" in geometry:
+        shifts = geometry["motion_shift_px"]
+        if (not isinstance(shifts, list) or not shifts or
+                any(type(x) not in (float, int) or not np.isfinite(x) for x in shifts)):
+            raise ValueError("Expected finite horizontal shifts in detector pixels")
     if geometry["correction"] not in ("model", "resample"):
         raise ValueError("geometry.correction must be model or resample")
     for key in ("roll_deg", "pixel_size_mm", "pixel_height_mm", "center_row"):
@@ -1266,7 +1276,8 @@ class StageStore:
     def _commit_archive(self, name, temporary, manifest, completed, cancel_event):
         archive = self.archive_path(name)
         os.utime(temporary, ns=(completed, completed))
-        with temporary.open("rb") as stream:
+        # Windows requires write access to flush a file handle.
+        with temporary.open("r+b") as stream:
             os.fsync(stream.fileno())
         _check_cancel(cancel_event)
         # The archive is complete and closed before the final name becomes
