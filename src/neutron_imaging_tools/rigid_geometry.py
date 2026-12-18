@@ -21,6 +21,10 @@ def validate_alignment(fit):
         or fit["aspect"] <= 0
     ):
         raise ValueError("Rigid alignment requires finite center, roll and positive pixel aspect")
+    if "column_bias" in fit:
+        bias = np.asarray(fit["column_bias"], float)
+        if bias.shape != (shape[2],) or not np.isfinite(bias).all() or np.max(abs(bias)) > 0.050001:
+            raise ValueError("Invalid fitted detector bias")
     if "cylinder_shift_px" in fit:
         shift = np.asarray(fit["cylinder_shift_px"], float)
         tolerance = fit.get("cylinder_tolerance_px")
@@ -68,6 +72,8 @@ def register_detector(image, fit, i):
     """Inverse-map the detector plane. Preserve field size and fill open beam."""
     import cv2
 
+    if "column_bias" in fit:
+        image = image * np.exp(np.asarray(fit["column_bias"], dtype="f"))
     dx, dy, _, _, roll = fit["poses"][i]
     a = np.deg2rad(roll + fit["roll_deg"])
     c, s = np.cos(a), np.sin(a)

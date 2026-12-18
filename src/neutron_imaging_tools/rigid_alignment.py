@@ -143,6 +143,99 @@ def _mask(shape):
     return np.outer(taper(h), taper(w)).astype("f")
 
 
+def _curvature(params, weight):
+    """Quadratic second differences in equivalent detector pixels, no wrap."""
+    delta = np.diff(params, n=2, axis=0)
+    grad = np.zeros_like(params)
+    grad[:-2] += delta
+    grad[1:-1] -= 2 * delta
+    grad[2:] += delta
+    return 0.5 * weight * np.sum(delta**2), weight * grad
+
+
+def _column_bias(residual, strength):
+    from scipy.ndimage import gaussian_filter1d
+
+    # A bounded, zero-DC detector term shared across all rows and views.
+    profile = residual.mean(axis=(0, 1), dtype=float)
+    high = profile - gaussian_filter1d(profile, 1.5)
+    return strength * high / max(1.0, np.max(np.abs(high)) / 0.05)
+
+
+def _shell_prior(volume, shell, strength):
+    """Estimate a common linear axis and coaxial radii from multiple heights.
+
+    Use a shared radial profile inside each wall band only. This encourages
+    constant wall thickness without imposing a solid disk or modifying the
+    final full-resolution reconstruction.
+    """
+    from scipy.ndimage import map_coordinates
+    from scipy.optimize import least_squares
+
+    cx, cy, band, *radii = shell
+    h, w, _ = volume.shape
+    z = np.linspace(3, h - 4, 9)
+    angle = np.arange(64) * np.pi / 32
+    rr = np.linspace(-band, band, 13)
+    pts = []
+    for i, r in enumerate(radii):
+        zz, aa, dr = np.meshgrid(z, angle, rr, indexing="ij")
+        x = cx + (r + dr) * np.cos(aa)
+        y = cy + (r + dr) * np.sin(aa)
+        signal = map_coordinates(volume, [zz, y, x], order=1)
+        weights = np.maximum(signal - signal.min(axis=2, keepdims=True), 0) ** 2
+        mass = weights.sum(axis=2)
+        valid = mass >= max(1e-14, np.percentile(mass, 20))
+        if valid.sum() < 32:
+            continue
+
+        def mean(v, weights=weights, valid=valid, mass=mass):
+            return (weights * v).sum(axis=2)[valid] / mass[valid]
+
+        pts.append(np.column_stack((mean(x), mean(y), mean(zz), np.full(valid.sum(), i))))
+    if not pts:
+        return None
+    x, y, z, idx = np.concatenate(pts).T
+
+    def residual(v):
+        t = 2 * z / (h - 1) - 1
+        return (
+            np.hypot(x - cx - v[0] - v[2] * t, y - cy - v[1] - v[3] * t)
+            - np.asarray(radii)[idx.astype(int)]
+            - v[4:][idx.astype(int)]
+        )
+
+    v = least_squares(
+        residual,
+        np.zeros(4 + len(radii)),
+        bounds=(-band / 2, band / 2),
+        loss="soft_l1",
+        f_scale=0.5,
+        max_nfev=12,
+    ).x
+    yy, xx = np.ogrid[:w, :w]
+    # Use one radial profile for all heights. Avoid allocating a 3D radius grid.
+    for i, r in enumerate(radii):
+
+        def wall(j, r=r, i=i):
+            t = 2 * j / (h - 1) - 1
+            d = np.hypot(xx - cx - v[0] - v[2] * t, yy - cy - v[1] - v[3] * t) - r - v[4 + i]
+            mask = abs(d) <= band
+            return mask, np.rint((d[mask] + band) * 2).astype(int)
+
+        total = np.zeros(int(4 * band) + 3)
+        count = np.zeros_like(total)
+        for j in range(3, h - 3):
+            mask, bins = wall(j)
+            total += np.bincount(bins, volume[j][mask], minlength=len(total))
+            count += np.bincount(bins, minlength=len(count))
+        profile = total / np.maximum(count, 1)
+        for j in range(3, h - 3):
+            mask, bins = wall(j)
+            volume[j][mask] += strength * (profile[bins] - volume[j][mask])
+    return v.tolist()
+
+
 def align_stack(
     data,
     angles_deg,
@@ -156,6 +249,13 @@ def align_stack(
     pose_steps=5,
     max_shift=3.0,
     horizontal_limit=None,
+    anchor=None,
+    adaptive=False,
+    smoothness=0.0,
+    bias_strength=0.0,
+    shell=None,
+    shell_strength=0.0,
+    diagnostics=None,
     max_angle=2.0,
     pitch=True,
     tv=0.02,
@@ -200,7 +300,22 @@ def align_stack(
     )
     if horizontal_limit is not None:
         limit[0] = min(max_shift, horizontal_limit)
-    lower, upper = (pose - limit) * scales, (pose + limit) * scales
+    base = pose.copy()
+    if anchor is not None:
+        base[:] = anchor
+        base[:, 2:] = np.deg2rad(base[:, 2:])
+    lower, upper = (base - limit) * scales, (base + limit) * scales
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["anchor"] = np.column_stack((base[:, :2], np.rad2deg(base[:, 2:])))
+    raw = p
+    bias = np.zeros(w)
+    best = np.inf
+    stable = 0
+    steps = []
+    changes = []
+    # Scale the prior by the data's mean horizontal gradient energy per view.
+    penalty = smoothness * np.sum(np.diff(p, axis=2) ** 2, dtype=float) / n
     bounds = list(zip(lower.ravel(), upper.ravel()))
     weights = _mask((h, w))
     vol = np.zeros((h + 4, w + 4, w + 4), "f")
@@ -220,12 +335,16 @@ def align_stack(
         f = frames(params.reshape(n, 5) / scales)
         pred, grad, _ = _rays(vol, f, p, weights, True, False)
         cost = 0.5 * np.sum(weights * (pred - p) ** 2, dtype=float)
+        if penalty:
+            extra, derivative = _curvature(params.reshape(n, 5), penalty)
+            return cost + extra, (grad / scales + derivative).ravel()
         return cost, (grad / scales).ravel()
 
     for cycle in range(outer):
         check()
         f = frames(pose)
         prev, momentum = vol, 1.0
+        last_error = np.inf
         for j in range(inner):
             check()
             if progress:
@@ -235,6 +354,12 @@ def align_stack(
                 )
             pred = _rays(vol, f, p, weights, False, False)[0]
             residual = (pred - p) * weights
+            if adaptive:
+                error = np.sum(residual * (pred - p), dtype=float)
+                if j and error >= last_error:
+                    vol = prev
+                    break
+                last_error = error
             back = _rays(vol, f, residual, weights, False, True)[2].sum(axis=0)
             step = 1.0 / (1.6 * n * w)
             update = vol - step * back
@@ -246,9 +371,18 @@ def align_stack(
             m = (1 + math.sqrt(1 + 4 * momentum**2)) / 2
             vol = update if j == inner - 1 else update + ((momentum - 1) / m) * (update - prev)
             prev, momentum = update, m
+        steps.append(j + 1)
+        if shell is not None and shell_strength:
+            diagnostics["axis_fit"] = _shell_prior(vol, shell, shell_strength)
+            vol *= support
+        if bias_strength:
+            predicted = _rays(vol, f, p, weights, False, False)[0]
+            bias = _column_bias((raw - predicted) * weights, bias_strength)
+            p = raw - bias.astype("f")
         if progress:
             progress(
-                (cycle + inner / (inner + 1)) / outer, f"Matching projections · {cycle + 1}/{outer}"
+                (cycle + inner / (inner + 1)) / outer,
+                f"Matching projections · {cycle + 1}/{outer}",
             )
         start = (pose * scales).ravel()
         before = objective(start)[0]
@@ -266,8 +400,27 @@ def align_stack(
             raise ValueError(
                 "Unstable alignment. Reduce the motion limits or inspect the angle sequence."
             )
+        change = float(np.sqrt(np.mean((result.x - start) ** 2)))
+        changes.append(change)
         pose = result.x.reshape(n, 5) / scales
         history.append([float(before), float(result.fun)])
+        if result.fun < best:
+            best = result.fun
+            best_pose = pose.copy()
+            best_bias = bias.copy()
+            best_cycle = cycle + 1
+            best_axis = diagnostics.get("axis_fit")
+        if adaptive:
+            small = cycle and abs(history[-2][1] - result.fun) <= 1e-4 * max(1.0, history[-2][1])
+            stable = stable + 1 if small and change < 0.002 else 0
+            if stable >= 3:
+                break
+    if adaptive:
+        pose, bias = best_pose, best_bias
+        diagnostics["axis_fit"] = best_axis
+    diagnostics.update(
+        best_cycle=best_cycle if adaptive else len(history), steps=steps, changes=changes, bias=bias
+    )
     poses = pose.copy()
     poses[:, 2:] = np.rad2deg(pose[:, 2:])
     return poses, history
@@ -323,6 +476,15 @@ def fit_rigid_alignment(
     centroid=False,
     cylinder_shift_px=None,
     cylinder_tolerance_px=0.5,
+    multiscale=False,
+    adaptive=False,
+    smoothness=0.0,
+    bias_strength=0.0,
+    cylinder_shell=None,
+    shell_strength=0.0,
+    memory_gb=16,
+    _anchor=None,
+    _stage=False,
     progress=None,
     cancel_event=None,
 ):
@@ -335,14 +497,94 @@ def fit_rigid_alignment(
     from threadpoolctl import threadpool_limits
 
     n, h, w = projections.shape
-    if not 16 <= size <= 160:
-        raise ValueError("Choose an alignment grid between 16 and 160 pixels")
+    from .preparation_memory import check_preparation_memory
+
+    if not (0 <= smoothness <= 10 and 0 <= bias_strength <= 1 and 0 <= shell_strength <= 1):
+        raise ValueError("Invalid smoothing, detector or wall weight")
+    if cylinder_shell is not None:
+        cylinder_shell = list(map(float, cylinder_shell))
+        if (
+            len(cylinder_shell) < 4
+            or not np.isfinite(cylinder_shell).all()
+            or min(cylinder_shell[2:]) <= 0
+            or max(cylinder_shell[2:]) >= w
+            or max(map(abs, cylinder_shell[:2])) >= w / 2
+            or min(cylinder_shell[3:]) <= cylinder_shell[2]
+            or np.any(np.diff(sorted(cylinder_shell[3:])) < 2 * cylinder_shell[2])
+        ):
+            raise ValueError(
+                "Use X, Y offsets, half-width and positive, separated wall radii in prepared pixels"
+            )
+    if not 16 <= size <= 384:
+        raise ValueError("Choose an alignment grid between 16 and 384 pixels")
     scale = min(1.0, size / max(h, w))
     height, width = round(h * scale), round(w * scale)
-    if min(height, width) < 12 or n * height * width > 60_000_000:
-        raise ValueError("Choose a grid with at least 12 pixels per side and at most 60M rays")
+    if min(height, width) < 12:
+        raise ValueError("Choose a grid with at least 12 pixels per side")
+    check_preparation_memory(
+        128 * (height + 4) * (width + 4) ** 2 + 32 * n * height * width + 12 * h * w,
+        memory_gb,
+        "rigid alignment",
+    )
+    if multiscale:
+        levels = [
+            k
+            for k in (64, 96, 160, 256)
+            if k < 0.85 * min(size, max(h, w)) and min(h, w) * k / max(h, w) >= 12
+        ] + [size]
+        if cylinder_shell and shell_strength and cylinder_shell[2] * width / w < 0.75:
+            raise ValueError("Increase the grid or wall band to resolve the cylinder")
+        levels = levels[-outer:]
+        records = []
+        total = 0
+        for i, k in enumerate(levels):
+            cycles = outer // len(levels) + int(i >= len(levels) - outer % len(levels))
+
+            def report(f, msg, total=total, cycles=cycles, k=k):
+                if progress:
+                    progress((total + cycles * f) / outer, f"Grid {k} · {msg}")
+
+            result = fit_rigid_alignment(
+                projections,
+                angles_deg,
+                center,
+                roll_deg=roll_deg,
+                aspect=aspect,
+                size=k,
+                outer=cycles,
+                inner=inner,
+                pose_steps=pose_steps,
+                max_shift=max_shift,
+                max_angle=max_angle,
+                pitch=pitch,
+                tv=tv,
+                initial=initial,
+                workers=workers,
+                centroid=centroid,
+                cylinder_shift_px=cylinder_shift_px,
+                cylinder_tolerance_px=cylinder_tolerance_px,
+                progress=report,
+                cancel_event=cancel_event,
+                adaptive=adaptive,
+                smoothness=smoothness,
+                bias_strength=bias_strength,
+                cylinder_shell=cylinder_shell,
+                shell_strength=shell_strength,
+                memory_gb=memory_gb,
+                _anchor=_anchor,
+                _stage=True,
+            )
+            total += cycles
+            initial = result["poses"]
+            _anchor = result.pop("_anchor")
+            records.extend(result["levels"])
+        result["levels"] = records
+        result["settings"].update(multiscale=True, outer=outer)
+        return result
     factors = np.array([width / w, height / h, 1.0, 1.0, 1.0])
     if initial is not None:
+        if np.shape(initial) != (n, 5) or not np.isfinite(initial).all():
+            raise ValueError("Expected one finite starting pose per view")
         initial = np.asarray(initial, float) * factors
         if not pitch:
             initial[:, 3] = 0
@@ -372,6 +614,15 @@ def fit_rigid_alignment(
         centroid = False
     if centroid and initial is None:
         initial = centroid_seed(data, angles_deg, max_shift * scale)
+    diagnostics = {}
+    shell = None
+    if cylinder_shell is not None and shell_strength:
+        shell = np.array(cylinder_shell) * factors[0]
+        shell[:2] += (width + 3) / 2
+        if shell[2] < 0.75:
+            shell = None
+            if not _stage:
+                raise ValueError("Increase the grid or wall band to resolve the cylinder")
     previous = get_num_threads()
     try:
         set_num_threads(min(config.NUMBA_NUM_THREADS, max(1, workers)))
@@ -388,6 +639,13 @@ def fit_rigid_alignment(
                 pose_steps=pose_steps,
                 max_shift=max_shift * scale,
                 horizontal_limit=horizontal_limit,
+                anchor=None if _anchor is None else np.asarray(_anchor) * factors,
+                diagnostics=diagnostics,
+                adaptive=adaptive,
+                smoothness=smoothness,
+                bias_strength=bias_strength,
+                shell=shell,
+                shell_strength=shell_strength,
                 max_angle=max_angle,
                 tv=tv,
                 pitch=pitch,
@@ -396,9 +654,13 @@ def fit_rigid_alignment(
             )
     finally:
         set_num_threads(previous)
+    if np.any(np.abs(pose / factors) >= [w, h, 30.0, 30.0, 30.0]):
+        raise ValueError(
+            "Fit exceeds the detector or rotation range. Reduce limits or restart without a seed."
+        )
     if progress:
-        progress(1.0, "Rigid alignment ready for review")
-    displacement = pose if initial is None else pose - initial
+        progress(1.0, "Rigid alignment ready for review" if not _stage else "Grid complete")
+    displacement = pose - diagnostics["anchor"]
     limits = np.array(
         [max_shift * scale, max_shift * scale, max_angle, max_angle if pitch else 0.0, max_angle]
     )
@@ -414,10 +676,27 @@ def fit_rigid_alignment(
             if cylinder_shift_px is not None
             else {}
         ),
+        **({"_anchor": (diagnostics["anchor"] / factors).tolist()} if _stage else {}),
+        "levels": [
+            {
+                "grid": [height, width],
+                "history": history,
+                "steps": diagnostics["steps"],
+                "changes": diagnostics["changes"],
+                "selected": diagnostics["best_cycle"],
+                "axis_fit": diagnostics.get("axis_fit"),
+            }
+        ],
+        **(
+            {"column_bias": cv2.resize(diagnostics["bias"][None], (w, 1))[0].tolist()}
+            if bias_strength
+            else {}
+        ),
         "version": 1,
         "shape": [n, h, w],
         "angles_deg": np.asarray(angles_deg, float).tolist(),
         "boundary_views": int(hits.any(axis=1).sum()),
+        "boundary_counts": hits.sum(axis=0).tolist(),
         "poses": (pose / factors).tolist(),
         "center": float(center),
         "roll_deg": float(roll_deg),
@@ -426,6 +705,12 @@ def fit_rigid_alignment(
         "aspect": float(aspect),
         "settings": {
             "size": size,
+            "adaptive": adaptive,
+            "multiscale": False,
+            "smoothness": smoothness,
+            "bias_strength": bias_strength,
+            "cylinder_shell": cylinder_shell,
+            "shell_strength": shell_strength,
             "centroid": centroid,
             "outer": outer,
             "inner": inner,

@@ -200,3 +200,76 @@ def test_cylinder_constraint_in_native_pixels(tolerance):
     assert fit["cylinder_shift_px"] == shifts.tolist()
     with pytest.raises(ValueError, match="cylinder"):
         fit_rigid_alignment(projections, np.rad2deg(theta), 15.5, cylinder_shift_px=shifts[:-1])
+
+
+def test_curvature_gradient_and_column_bias():
+    from neutron_imaging_tools.rigid_alignment import _column_bias, _curvature
+
+    poses = np.random.default_rng(2).normal(size=(15, 5))
+    _, grad = _curvature(poses, 0.2)
+    for i in (0, 7, 14):
+        offset = np.zeros_like(poses)
+        offset[i, 2] = 1e-5
+        diff = _curvature(poses + offset, 0.2)[0] - _curvature(poses - offset, 0.2)[0]
+        assert grad[i, 2] == pytest.approx(diff / 2e-5)
+    profile = np.ones((12, 18, 21))
+    profile[:, :, 10] += 0.01
+    bias = _column_bias(profile, 1)
+    assert bias.argmax() == 10 and abs(bias.sum()) < 1e-8
+    fit = {
+        "poses": [[0] * 5],
+        "aspect": 1,
+        "roll_deg": 0,
+        "center": 10,
+        "column_bias": bias.tolist(),
+    }
+    np.testing.assert_allclose(
+        register_detector(np.exp(-bias[None, :]).astype("f"), fit, 0), 1, atol=1e-6
+    )
+
+
+def test_levels_share_limits_and_retain_best():
+    from neutron_imaging_tools.rigid_alignment import fit_rigid_alignment
+    from neutron_imaging_tools.rigid_geometry import validate_alignment
+
+    _, theta, _, data = phantom(12, 80)
+    fit = fit_rigid_alignment(
+        data,
+        np.rad2deg(theta),
+        39.5,
+        size=80,
+        outer=4,
+        inner=2,
+        pose_steps=2,
+        multiscale=True,
+        adaptive=True,
+        smoothness=0.1,
+        bias_strength=0.3,
+        cylinder_shell=[0, 0, 3, 14],
+        shell_strength=0.1,
+        max_shift=0.25,
+        max_angle=0.1,
+    )
+    validate_alignment(fit)
+    assert [level["grid"][0] for level in fit["levels"]] == [64, 80]
+    assert np.all(
+        np.max(np.abs(fit["poses"]), axis=0) <= [0.250001, 0.250001, 0.100001, 0.100001, 0.100001]
+    )
+    for level in fit["levels"]:
+        assert level["selected"] == np.argmin(np.asarray(level["history"])[:, 1]) + 1
+    assert len(fit["column_bias"]) == 80
+    fit["column_bias"] = [1.0]
+    with pytest.raises(ValueError, match="bias"):
+        validate_alignment(fit)
+
+
+def test_shell_locality_and_common_axis():
+    from neutron_imaging_tools.rigid_alignment import _shell_prior
+
+    z, y, x = np.indices((28, 52, 52))
+    r = np.hypot(x - 26 - z / 28, y - 26)
+    vol = np.exp(-((r - 14) ** 2)).astype("f")
+    vol[:, 26, 26] = 7
+    axis = _shell_prior(vol, [26, 26, 4, 14], 0.3)
+    assert axis is not None and axis[2] > 0
+    assert np.all(vol[:, 26, 26] == 7)
