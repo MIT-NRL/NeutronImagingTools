@@ -901,7 +901,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
     from .checkpoint_retention import read_retention
 
     recipe = validate_recipe(recipe)
-    if through not in ("merged", "references", "references_aligned", "raw_filtered", "flat_corrected", "normalized", "filtered", "striped", "preprocessed"):
+    if through not in ("merged", "references", "references_aligned", "raw_filtered", "flat_corrected", "normalized", "filtered", "striped", "transmission", "preprocessed"):
         raise ValueError(f"Unknown tomography preparation boundary: {through}")
     prep = recipe["preparation"]
     raw_options = outlier_options(prep["outliers"])
@@ -1576,7 +1576,7 @@ def prepare_recipe(recipe, *, run_dir, through="preprocessed", resume=True, prog
             writer.abort()
             raise
         preprocessed = store.open_stage("preprocessed")
-    if ram_store is not None:
+    if ram_store is not None or through == "transmission":
         return finish_step("preprocessed")
     _prepared_attenuation(
         store, recipe, preprocessed, resume,
