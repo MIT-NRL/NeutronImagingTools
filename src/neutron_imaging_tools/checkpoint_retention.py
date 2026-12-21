@@ -246,3 +246,141 @@ def keep_final_preparation(run_dir, *, progress=None, cancel_event=None):
                 shutil.rmtree(parked)
             _emit(progress, index / len(record["stages"]), f"Cleared {name}")
         return preparation_storage(run_dir, cancel_event=cancel_event)
+
+
+def _scan_branches(run_dir):
+    """Find preparation variants for the same acquisition in the reserved output tree."""
+    from .workflow_runner import _preparation_reuse_sources
+
+    recipe = load_recipe(run_dir / "prepared-recipe.json")
+    projections = recipe["input"]["projection_files"]
+    branches = [run_dir]
+    for branch in _preparation_reuse_sources(run_dir):
+        request = next((branch / name for name in ("prepared-recipe.json", "preparation-request.json")
+                        if (branch / name).is_file()), None)
+        if request is None:
+            continue
+        try:
+            previous = load_recipe(request)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if previous["input"]["projection_files"] == projections:
+            branches.append(branch)
+    return branches
+
+
+def _intermediate_paths(branch):
+    """List the named upstream payloads, including interrupted cleanup."""
+    store = StageStore(branch / "checkpoints")
+    if store.root.is_symlink():
+        return
+    for name in _INTERMEDIATES:
+        for path in (store.directory_path(name), _parked_stage(store, name)):
+            if path.is_dir() and not path.is_symlink():
+                yield path
+
+
+def scan_preparation_storage(run_dir, *, cancel_event=None):
+    """Measure unique cache allocations and space recoverable across the scan."""
+    from .workflow_runner import _cancel
+
+    run_dir = Path(run_dir).expanduser().resolve()
+    report = preparation_storage(run_dir, cancel_event=cancel_event)
+    if not (run_dir / "prepared-recipe.json").is_file():
+        return report
+    # Count every directory entry for an inode before deciding whether deleting
+    # the planned paths will remove its last hard link.
+    allocations = {}
+    branches = []
+    for branch in _scan_branches(run_dir):
+        paths = list(_intermediate_paths(branch))
+        if paths:
+            branches.append(str(branch))
+        for path in paths:
+            for directory, _, names in os.walk(path, followlinks=False):
+                _cancel(cancel_event)
+                for name in names:
+                    item = Path(directory) / name
+                    try:
+                        info = item.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if item.is_symlink():
+                        continue
+                    key = (info.st_dev, info.st_ino)
+                    size = getattr(info, "st_blocks", (info.st_size + 511) // 512) * 512
+                    entry = allocations.setdefault(key, [size, info.st_nlink, 0])
+                    entry[2] += 1
+    report["scan"] = {
+        "branches": branches,
+        "intermediate_bytes": sum(size for size, _, _ in allocations.values()),
+        "reclaimable_bytes": sum(size for size, links, count in allocations.values() if links == count),
+        "clearable": bool(branches),
+    }
+    return report
+
+
+def _partial_cleanup_plan(branch):
+    """Validate disposable checkpoints in a branch without a final preparation."""
+    store = StageStore(branch / "checkpoints")
+    if store.stage_path("preprocessed").exists() or (branch / "dataset.json").exists():
+        raise ValueError(f"Cannot clear incomplete preparation metadata in {branch}")
+    disposable = []
+    for name in reversed(_INTERMEDIATES):
+        path = store.directory_path(name)
+        parked = _parked_stage(store, name)
+        if path.is_symlink() or parked.is_symlink() or store.archive_path(name).exists():
+            raise ValueError(f"Unexpected linked or archived checkpoint for {name} in {branch}")
+        if path.exists():
+            manifest = store.manifest(name)
+            expected = set(manifest["arrays"]) | {"complete.json", "zarr.json"}
+            if (parked.exists() or any(entry.name not in expected or entry.is_symlink()
+                                       for entry in path.iterdir())):
+                raise ValueError(f"Unexpected checkpoint contents for {name} in {branch}")
+            disposable.append((path, parked, manifest["identity"]))
+        elif parked.exists():
+            disposable.append((path, parked, None))
+    identities = {identity for _, _, identity in disposable if identity is not None}
+    if any(stage["name"] not in _INTERMEDIATES and stage["parent"] in identities
+           for stage in store.list_stages()):
+        raise ValueError(f"A saved result still depends on preprocessing in {branch}")
+    return disposable
+
+
+def keep_final_scan(run_dir, *, progress=None, cancel_event=None):
+    """Release all scan intermediates and retain each committed final dataset."""
+    from contextlib import ExitStack
+    from .workflow_runner import _cancel, _emit, _run_lock
+
+    run_dir = Path(run_dir).expanduser().resolve()
+    branches = _scan_branches(run_dir)
+    with ExitStack() as locks:
+        # Acquire all locks before deleting anything so a running sibling cannot
+        # lose an input. Reuse the existing final-only provenance commit.
+        for branch in sorted(branches):
+            locks.enter_context(_run_lock(branch))
+        complete = []
+        partial = []
+        for branch in branches:
+            _cancel(cancel_event)
+            if not list(_intermediate_paths(branch)):
+                continue
+            if (branch / "prepared-recipe.json").is_file():
+                complete.append(branch)
+            else:
+                partial.extend(_partial_cleanup_plan(branch))
+        total = len(complete) + len(partial)
+        for index, branch in enumerate(complete):
+            keep_final_preparation(
+                branch, cancel_event=cancel_event,
+                progress=lambda fraction, message, index=index: _emit(
+                    progress, (index + fraction) / total, message),
+            )
+        for index, (path, parked, _) in enumerate(partial, len(complete)):
+            _cancel(cancel_event)
+            if path.exists():
+                path.rename(parked)
+            if parked.exists():
+                shutil.rmtree(parked)
+            _emit(progress, (index + 1) / total, f"Cleared {path.name} from {path.parent.parent.name}")
+        return scan_preparation_storage(run_dir, cancel_event=cancel_event)

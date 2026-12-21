@@ -1608,6 +1608,51 @@ def _attenuation_name(recipe):
     return PREPARED_ATTENUATION
 
 
+def _prune_geometry_attenuation(store, keep_name):
+    """Remove superseded projection caches while preserving volume provenance."""
+    if not re.fullmatch(r"attenuation-[0-9a-f]{16}", keep_name):
+        raise ValueError("Select a committed geometry attenuation checkpoint.")
+    if store.root.is_symlink():
+        raise ValueError("Geometry caches must be stored directly in this checkpoint directory.")
+    parent = store.manifest("preprocessed")["identity"]
+    keep = store.manifest(keep_name)
+    if keep["parent"] != parent or "projections" not in keep["arrays"]:
+        raise ValueError("Selected geometry cache does not match the prepared dataset.")
+    stages = store.list_stages()
+    referenced = {stage["parent"] for stage in stages}
+    removed = []
+    for parked in store.root.glob(".deleting-geometry-attenuation-*"):
+        if (re.fullmatch(r"\.deleting-geometry-attenuation-[0-9a-f]{16}", parked.name)
+                and parked.is_dir() and not parked.is_symlink()):
+            shutil.rmtree(parked)
+    for stage in stages:
+        name = stage["name"]
+        if (name == keep_name or not re.fullmatch(r"attenuation-[0-9a-f]{16}", name)
+                or stage["parent"] != parent or stage["identity"] in referenced
+                or "projections" not in stage["arrays"]):
+            continue
+        path = store.directory_path(name)
+        expected = set(stage["arrays"]) | {"complete.json", "zarr.json"}
+        if (Path(stage["path"]) != path or path.is_symlink() or not path.is_dir()
+                or any(entry.name not in expected or entry.is_symlink() for entry in path.iterdir())):
+            continue
+        parked = store.root / f".deleting-geometry-{name}"
+        if parked.exists() or parked.is_symlink():
+            continue
+        path.rename(parked)
+        shutil.rmtree(parked)
+        removed.append(name)
+    return removed
+
+
+@_locked_run
+def prune_geometry_attenuation(run_dir, keep_name):
+    """Keep the selected correction and any caches required by saved volumes or slabs."""
+    store = StageStore(run_dir / "checkpoints")
+    store.open_stage(keep_name, parent="preprocessed")
+    return _prune_geometry_attenuation(store, keep_name)
+
+
 def _attenuation_info(recipe, group):
     """Bind the current reconstruction geometry to its attenuation data."""
     metadata = group.attrs["metadata"]
@@ -1703,7 +1748,9 @@ def attenuation_stage(
         recorded = store.manifest(name)["metadata"]
         for key in ("effective_geometry", "crop_offset", "output_shape"):
             metadata[key] = recorded[key]
-        return _existing(store, name, metadata, "preprocessed", resume)
+        group = _existing(store, name, metadata, "preprocessed", resume)
+        _prune_geometry_attenuation(store, name)
+        return group
 
     budget_gb = recipe["execution"]["memory_gb"]
     _check_working_memory(h * w * 48, budget_gb, "Attenuation resampling")
@@ -1821,7 +1868,10 @@ def _write_attenuation(store, name, source, metadata, budget_gb, progress, cance
     except BaseException:
         writer.abort()
         raise
-    return store.open_stage(name)
+    group = store.open_stage(name)
+    if name != PREPARED_ATTENUATION:
+        _prune_geometry_attenuation(store, name)
+    return group
 
 
 def _leap_setup(recipe, run_dir, group):

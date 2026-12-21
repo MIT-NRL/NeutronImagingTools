@@ -44,7 +44,7 @@ def _resources(resources):
     result = {"cpus": 10, "gpus": 1, "memory_gb": 20, "walltime": "05:00:00",
               "partition": "mit_normal_gpu", "account": None, "python": sys.executable,
               "gpu_type": None}
-    if resources is not None and (not isinstance(resources, dict) or set(resources) - set(result)):
+    if resources is not None and (not isinstance(resources, dict) or set(resources) - set(result) - {"gpu_types"}):
         raise ValueError("Unsupported execution resources")
     result.update(resources or {})
     for key in ("cpus", "memory_gb"):
@@ -55,6 +55,12 @@ def _resources(resources):
     for key in ("partition", "account", "gpu_type"):
         if result[key] is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+", str(result[key])):
             raise ValueError(f"Invalid Slurm {key}")
+    if "gpu_types" in result:
+        types = result["gpu_types"]
+        if (not isinstance(types, list) or len(types) == 1 or result["gpu_type"] is not None
+                or not result["gpus"] or any(not isinstance(t, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", t)
+                                             for t in types) or len(set(types)) != len(types)):
+            raise ValueError("Use gpu_type for one model or gpu_types for multiple models or any GPU.")
     if not isinstance(result["python"], str) or not result["python"] or any(c in result["python"] for c in "\n\r\x00"):
         raise ValueError("python must be a single executable path")
     return result
@@ -72,8 +78,18 @@ def _command(recipe_path, run_dir, resources, until="reconstruct", resume=True, 
     return command
 
 
+def validate_slurm_email(address):
+    """Accept one plain mailbox safe for an unquoted Slurm directive."""
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    if (not isinstance(address, str) or len(address) > 254
+            or not re.fullmatch(rf"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@{label}(?:\.{label})+", address)
+            or len(address.split("@")[0]) > 64):
+        raise ValueError("Enter one valid email address or turn off email notifications.")
+    return address
+
+
 def render_slurm_script(recipe_path, run_dir, resources=None, *, until="reconstruct", resume=True,
-                        progress_path=None):
+                        progress_path=None, mail_user=None):
     """Render a shell-quoted job script; rendering never submits a job."""
     resources = _resources(resources)
     run_dir = _path(run_dir)
@@ -82,8 +98,17 @@ def render_slurm_script(recipe_path, run_dir, resources=None, *, until="reconstr
              f"#SBATCH --time={resources['walltime']}",
              f"#SBATCH --output={shlex.quote(str(Path(run_dir) / 'slurm-%j.out'))}",
              f"#SBATCH --error={shlex.quote(str(Path(run_dir) / 'slurm-%j.err'))}"]
+    if mail_user is not None:
+        lines.extend([f"#SBATCH --mail-user={validate_slurm_email(mail_user)}",
+                      "#SBATCH --mail-type=BEGIN,END,FAIL"])
     if resources["gpus"]:
-        model = f":{resources['gpu_type']}" if resources["gpu_type"] else ""
+        initial = resources["gpu_type"]
+        if "gpu_types" in resources:
+            # ORCD assigns untyped submissions to L40S. Configure the final
+            # untyped GRES and node features while this job is still held.
+            lines.append("#SBATCH --hold")
+            initial = next(iter(resources["gpu_types"]), None)
+        model = f":{initial}" if initial else ""
         lines.append(f"#SBATCH --gres=gpu{model}:{resources['gpus']}")
     for key in ("partition", "account"):
         if resources[key]:
@@ -142,18 +167,78 @@ def _snapshot_recipe(recipe_path, attempt, resources, *, local=False):
     return destination, effective
 
 
-def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="reconstruct", resume=True):
+def _gpu_node_features(resources):
+    """Resolve ORCD node-name features, rejecting ambiguous or mixed GPU hosts."""
+    models = set(resources["gpu_types"])
+    if not models:
+        return ""
+    command = ["sinfo", "-N", "-h", "-o", "%P|%N|%G|%f"]
+    if resources["partition"]:
+        command.extend(["-p", resources["partition"]])
+    listing = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+    allowed = set()
+    forbidden = set()
+    found = set()
+    for line in listing.stdout.splitlines():
+        partition, node, gres, features = line.split("|")
+        if not resources["partition"] and not partition.endswith("*"):
+            continue
+        # ORCD exposes node3401-c1 as feature node3401.
+        feature = re.sub(r"-c[0-9]+$", "", node)
+        labels = set(features.split(","))
+        cards = re.findall(r"(?:^|,)gpu(?::([\w.-]+))?:(\d+)", gres)
+        if (feature not in labels or not re.fullmatch(r"[A-Za-z0-9_.-]+", feature)
+                or len(cards) != 1 or cards[0][0] not in models
+                or int(cards[0][1]) < resources["gpus"]):
+            forbidden.update(labels)
+            continue
+        allowed.add(feature)
+        found.add(cards[0][0])
+    if found != models or allowed & forbidden:
+        raise RuntimeError("Cannot identify unique Slurm node features for all selected GPU types. "
+                           "Refresh the partition or select a single GPU type.")
+    return "|".join(sorted(allowed))
+
+
+def _release_gpu_job(job_id, resources, features):
+    """Broaden a held typed request and check Slurm's effective settings before release."""
+    gres = f"gpu:{resources['gpus']}"
+    try:
+        subprocess.run(["scontrol", "update", f"JobId={job_id}", f"Gres={gres}", f"Features={features}"],
+                       capture_output=True, text=True, check=True, timeout=15)
+        result = subprocess.run(["scontrol", "show", "job", job_id, "-o"],
+                                capture_output=True, text=True, check=True, timeout=15)
+        fields = dict(part.split("=", 1) for part in result.stdout.split() if "=" in part)
+        if (fields.get("JobId") != job_id or fields.get("JobState") != "PENDING"
+                or fields.get("TresPerNode") != f"gres/{gres}"
+                or fields.get("Features") != (features or "(null)")):
+            raise RuntimeError("Slurm did not retain the requested GPU count and node constraints.")
+        subprocess.run(["scontrol", "release", job_id], capture_output=True, text=True,
+                       check=True, timeout=15)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        # Only this submission's held job can be cleaned up. Never cancel a running job.
+        detail = getattr(exc, "stderr", None) or str(exc)
+        try:
+            subprocess.run(["scancel", "--state=PENDING", job_id], check=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as cleanup:
+            raise RuntimeError(f"Check Slurm job {job_id} manually. GPU setup failed ({detail}) "
+                               f"and cleanup could not be verified ({cleanup}).") from exc
+        raise RuntimeError(f"Could not configure GPU choices on Slurm job {job_id}. {detail}") from exc
+
+
+def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="reconstruct", resume=True,
+                 mail_user=None):
     """Save a reviewable script and submit it only when ``dry_run=False``."""
     overrides = resources
     resources = _resources(resources)
     # Validate paths/resources before creating the attempt. The executed request
     # is then frozen now, including while a submitted job waits in the queue.
-    render_slurm_script(recipe_path, run_dir, resources, until=until, resume=resume)
+    render_slurm_script(recipe_path, run_dir, resources, until=until, resume=resume, mail_user=mail_user)
     attempt = _attempt(run_dir, "slurm")
     snapshot, resources = _snapshot_recipe(recipe_path, attempt, overrides)
     progress_path = attempt / "progress.json"
     script = render_slurm_script(snapshot, run_dir, resources, until=until, resume=resume,
-                                 progress_path=progress_path)
+                                 progress_path=progress_path, mail_user=mail_user)
     script_path = attempt / "job.sbatch"
     script_path.write_text(script, encoding="utf-8")
     command = ["sbatch", "--parsable", str(script_path)]
@@ -167,12 +252,19 @@ def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="
     if dry_run:
         return record
     try:
+        flexible = "gpu_types" in resources
+        if flexible:
+            record["gpu_features"] = _gpu_node_features(resources)
         result = subprocess.run(command, capture_output=True, text=True, check=True)
         job_id = result.stdout.strip().split(";", 1)[0]
         if not re.fullmatch(r"\d+(?:_[\d\[\],%-]+)?", job_id):
             raise RuntimeError(f"Unexpected sbatch --parsable response: {result.stdout!r}")
+        if flexible:
+            record.update(job_id=job_id, status="held")
+            _write_json(record["status_path"], record)
+            _release_gpu_job(job_id, resources, record["gpu_features"])
         record.update(job_id=job_id, status="submitted", submitted=_now(), stdout=result.stdout, stderr=result.stderr)
-    except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
         record.update(status="submission_failed", error=str(exc))
         _write_json(record["status_path"], record)
         raise

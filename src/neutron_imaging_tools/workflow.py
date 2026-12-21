@@ -409,7 +409,7 @@ def validate_recipe(recipe):
         "geometry": {"pixel_height_mm", "center_row", "pitch_deg", "motion_shift_px", "rigid_alignment"},
         "preparation": {"raw_filter_scope"},
         "reconstruction": {"xy_crop"},
-        "execution": {"gpu_type"},
+        "execution": {"gpu_type", "gpu_types"},
     }
     for section in (
         "input",

@@ -252,3 +252,71 @@ def test_local_caps_before_snapshot_and_exports_all_pools(tmp_path, monkeypatch)
     assert slurm['resources']['cpus'] == 8 and slurm['resources']['memory_gb'] == 20
     assert slurm['until'] == 'prepare'
     assert '--until prepare' in open(slurm['script_path']).read()
+
+
+@pytest.mark.parametrize("models,features", [([], ""), (["h100", "h200"], "node17|node34")])
+def test_flexible_gpu_submission_keeps_one_verified_job(tmp_path, monkeypatch, models, features):
+    save_recipe(default_recipe(), tmp_path / "recipe.json")
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[0] == "sinfo":
+            out = ("gpu|node17|gpu:h100:4|node17,rocky8\n"
+                   "gpu|node34-c1|gpu:h200:8(S:0-1)|node34,rocky8\n"
+                   "gpu|node41|gpu:l40s:4|node41,rocky8\n"
+                   "gpu|node42|gpu:h200:1|node42,rocky8\n"
+                   "gpu|node56|gpu:h100:4,gpu:l4:4|node56,rocky8\n")
+        elif command[0] == "sbatch":
+            out = "12345"
+        elif command[1] == "show":
+            out = f"JobId=12345 JobState=PENDING Features={features or '(null)'} TresPerNode=gres/gpu:2"
+        else:
+            out = ""
+        return subprocess.CompletedProcess(command, 0, out, "")
+
+    monkeypatch.setattr(execution.subprocess, "run", run)
+    record = execution.submit_slurm(tmp_path / "recipe.json", tmp_path,
+                                    {"gpu_types": models, "partition": "gpu", "gpus": 2})
+    assert record["status"] == "submitted"
+    assert json.loads(open(record["recipe_path"]).read())["execution"]["gpu_types"] == models
+    assert "#SBATCH --hold" in open(record["script_path"]).read()
+    assert sum(command[0] == "sbatch" for command in commands) == 1
+    assert commands[-3] == ["scontrol", "update", "JobId=12345", "Gres=gpu:2", f"Features={features}"]
+    assert commands[-1] == ["scontrol", "release", "12345"]
+
+
+def test_unverified_gpu_request_is_never_released(tmp_path, monkeypatch):
+    save_recipe(default_recipe(), tmp_path / "recipe.json")
+    runner = Mock(side_effect=[
+        subprocess.CompletedProcess([], 0, "789", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "JobId=789 JobState=PENDING Features=(null) TresPerNode=gres/gpu:l40s:2", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+    ])
+    monkeypatch.setattr(execution.subprocess, "run", runner)
+    with pytest.raises(RuntimeError, match="did not retain"):
+        execution.submit_slurm(tmp_path / "recipe.json", tmp_path, {"gpu_types": [], "gpus": 2})
+    assert runner.call_args.args[0] == ["scancel", "--state=PENDING", "789"]
+
+
+@pytest.mark.parametrize("until", ["prepare", "reconstruct"])
+def test_notification_email_only_in_opted_in_job_script(tmp_path, until, monkeypatch):
+    address = "user+jobs@example.org"
+    monkeypatch.setenv("NIT_SLURM_EMAIL", address)
+    path = save_recipe(default_recipe(), tmp_path / "recipe.json")
+    plain = execution.submit_slurm(path, tmp_path, dry_run=True, until=until)
+    assert "--mail-" not in open(plain["script_path"]).read()
+    job = execution.submit_slurm(path, tmp_path, dry_run=True, until=until, mail_user=address)
+    script = open(job["script_path"]).read()
+    assert f"#SBATCH --mail-user={address}\n" in script
+    assert "#SBATCH --mail-type=BEGIN,END,FAIL\n" in script
+    assert address not in open(job["recipe_path"]).read()
+    assert address not in json.dumps(job)
+
+
+@pytest.mark.parametrize("bad", ["", "bad", "a@b.org,c@d.org", "a@b.org\n#SBATCH --exclusive", "a@b.org --hold"])
+def test_invalid_notification_address_rejected_before_submission(tmp_path, bad):
+    with pytest.raises(ValueError, match="email address"):
+        execution.submit_slurm(tmp_path / "recipe.json", tmp_path, mail_user=bad)
+    assert not (tmp_path / "attempts").exists()

@@ -213,6 +213,34 @@ def test_resampled_roll_still_interpolates_transmission_before_attenuation(recip
     assert store.manifest(runner._attenuation_name(recipe))["parent"] == store.manifest("preprocessed")["identity"]
 
 
+def test_geometry_cache_replacement_preserves_native_and_volume_parents(recipe, tmp_path):
+    runner.prepare_recipe(recipe, run_dir=tmp_path)
+    store = StageStore(tmp_path / "checkpoints")
+    recipe["geometry"].update(center=4.7, roll_deg=5.0, correction="resample")
+    first = runner._attenuation_name(recipe)
+    group = runner.attenuation_stage(recipe, tmp_path)
+    original = np.asarray(group["projections"])
+    recipe["geometry"]["roll_deg"] = 6.0
+    second = runner._attenuation_name(recipe)
+    runner.attenuation_stage(recipe, tmp_path)
+    assert not store.stage_path(first).exists()
+    assert store.stage_path(second).exists()
+    assert store.stage_path(runner.PREPARED_ATTENUATION).exists()
+
+    # A saved reconstruction or slab still needs its attenuation parent.
+    store.write_stage("chunk-protected", {"volume": np.zeros((1, 2, 2), np.float32)}, {}, parent=second)
+    recipe["geometry"]["roll_deg"] = 5.0
+    np.testing.assert_array_equal(runner.attenuation_stage(recipe, tmp_path)["projections"][:], original)
+    assert store.stage_path(second).exists()
+    recipe["geometry"]["roll_deg"] = 7.0
+    third = runner._attenuation_name(recipe)
+    runner.attenuation_stage(recipe, tmp_path)
+    assert not store.stage_path(first).exists()
+    assert store.stage_path(second).exists()
+    assert store.stage_path(third).exists()
+    assert runner.prune_geometry_attenuation(tmp_path, third) == []
+
+
 def test_gridrec_batches_match_serial_trials_including_border(recipe, tmp_path, monkeypatch):
     pytest.importorskip("tomopy")
     from neutron_imaging_tools import resources
