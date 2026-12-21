@@ -44,9 +44,17 @@ def _resources(resources):
     result = {"cpus": 10, "gpus": 1, "memory_gb": 20, "walltime": "05:00:00",
               "partition": "mit_normal_gpu", "account": None, "python": sys.executable,
               "gpu_type": None}
-    if resources is not None and (not isinstance(resources, dict) or set(resources) - set(result) - {"gpu_types"}):
+    if resources is not None and (not isinstance(resources, dict) or set(resources) - set(result) - {"gpu_types", "exclude_nodes", "replaces"}):
         raise ValueError("Unsupported execution resources")
     result.update(resources or {})
+    nodes = result.get("exclude_nodes", [])
+    if not isinstance(nodes, list) or any(
+        not isinstance(node, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", node)
+        for node in nodes
+    ):
+        raise ValueError("Invalid Slurm node exclusion")
+    if "replaces" in result:
+        result["replaces"] = _job_id(result["replaces"])
     for key in ("cpus", "memory_gb"):
         _positive(result[key], key)
     _positive(result["gpus"], "gpus", allow_zero=True)
@@ -98,6 +106,8 @@ def render_slurm_script(recipe_path, run_dir, resources=None, *, until="reconstr
              f"#SBATCH --time={resources['walltime']}",
              f"#SBATCH --output={shlex.quote(str(Path(run_dir) / 'slurm-%j.out'))}",
              f"#SBATCH --error={shlex.quote(str(Path(run_dir) / 'slurm-%j.err'))}"]
+    if resources.get("exclude_nodes"):
+        lines.append("#SBATCH --exclude=" + ",".join(dict.fromkeys(resources["exclude_nodes"])))
     if mail_user is not None:
         lines.extend([f"#SBATCH --mail-user={validate_slurm_email(mail_user)}",
                       "#SBATCH --mail-type=BEGIN,END,FAIL"])
@@ -229,13 +239,17 @@ def _release_gpu_job(job_id, resources, features):
 def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="reconstruct", resume=True,
                  mail_user=None):
     """Save a reviewable script and submit it only when ``dry_run=False``."""
-    overrides = resources
+    original = resources or {}
     resources = _resources(resources)
+    # Scheduler policy belongs to the attempt, outside the scientific recipe.
+    policy = {k: resources[k] for k in ("exclude_nodes", "replaces") if k in resources}
+    overrides = {k: v for k, v in original.items() if k not in policy}
     # Validate paths/resources before creating the attempt. The executed request
     # is then frozen now, including while a submitted job waits in the queue.
     render_slurm_script(recipe_path, run_dir, resources, until=until, resume=resume, mail_user=mail_user)
     attempt = _attempt(run_dir, "slurm")
     snapshot, resources = _snapshot_recipe(recipe_path, attempt, overrides)
+    resources.update(policy)
     progress_path = attempt / "progress.json"
     script = render_slurm_script(snapshot, run_dir, resources, until=until, resume=resume,
                                  progress_path=progress_path, mail_user=mail_user)
@@ -248,6 +262,8 @@ def submit_slurm(recipe_path, run_dir, resources=None, *, dry_run=False, until="
               "progress_path": str(progress_path),
               "recipe_path": str(snapshot), "source_recipe_path": _path(recipe_path),
               "run_dir": _path(run_dir), "resources": resources, "until": until, "resume": resume}
+    if "replaces" in policy:
+        record["replaces"] = policy["replaces"]
     _write_json(record["status_path"], record)
     if dry_run:
         return record
@@ -283,25 +299,32 @@ def poll_slurm(job_id):
     """Read queue state, falling back to accounting for completed jobs."""
     job_id = _job_id(job_id)
     queue = subprocess.run(["squeue", "--noheader", "--jobs", job_id, "--format=%i|%T|%R"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=15)
     # Slurm can return an error instead of an empty queue once the controller
     # drops a finished job. Accounting retains its final state and exit code.
     if queue.returncode and "invalid job id" not in queue.stderr.lower():
         queue.check_returncode()
     rows = [line.split("|", 2) for line in queue.stdout.splitlines() if line.strip()]
-    if rows:
+    # Terminal queue entries can linger briefly. Wait for accounting so
+    # recovery has the failed node and the application exit code.
+    if rows and rows[0][1].strip() not in {"NODE_FAIL", "FAILED", "TIMEOUT"}:
         return {"job_id": job_id, "source": "squeue", "jobs": [
             {"job_id": row[0].strip(), "state": row[1].strip(), "reason": row[2].strip()} for row in rows],
             "state": rows[0][1].strip()}
     accounting = subprocess.run(["sacct", "--noheader", "--parsable2", "--jobs", job_id,
-                                 "--format=JobIDRaw,State,ExitCode,ElapsedRaw"], capture_output=True, text=True, check=True)
+                                 "--format=JobIDRaw,State,ExitCode,ElapsedRaw,NodeList"],
+                                capture_output=True, text=True, check=True, timeout=15)
     rows = [line.split("|") for line in accounting.stdout.splitlines() if line.strip()]
     jobs = [{"job_id": row[0], "state": row[1], "exit_code": row[2]} for row in rows if len(row) >= 3]
-    main = next((job for job in jobs if job["job_id"] == job_id), jobs[0] if jobs else {})
+    main = next((job for job in jobs if job["job_id"] == job_id), {})
     result = {"job_id": job_id, "source": "sacct", "state": main.get("state", "UNKNOWN"), "jobs": jobs}
     for row in rows:
-        if row[0] == job_id and len(row) > 3 and row[3].isdigit():
-            result["elapsed_seconds"] = int(row[3])
+        if row[0] == job_id and len(row) >= 3:
+            result["exit_code"] = row[2]
+            if len(row) > 3 and row[3].isdigit():
+                result["elapsed_seconds"] = int(row[3])
+            if len(row) > 4:
+                result["node_list"] = row[4]
             break
     return result
 

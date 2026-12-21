@@ -320,3 +320,31 @@ def test_invalid_notification_address_rejected_before_submission(tmp_path, bad):
     with pytest.raises(ValueError, match="email address"):
         execution.submit_slurm(tmp_path / "recipe.json", tmp_path, mail_user=bad)
     assert not (tmp_path / "attempts").exists()
+
+
+def test_replacement_policy_stays_out_of_recipe(tmp_path, monkeypatch):
+    path = save_recipe(default_recipe(), tmp_path / "recipe.json")
+    policy = {"exclude_nodes": ["node3", "node4"], "replaces": "123"}
+    receipt = execution.submit_slurm(path, tmp_path, policy, dry_run=True)
+    assert receipt["replaces"] == "123"
+    assert "#SBATCH --exclude=node3,node4\n" in open(receipt["script_path"]).read()
+    assert not set(policy).intersection(json.load(open(receipt["recipe_path"]))["execution"])
+    for nodes in ("node3", ["node3\n#SBATCH --hold"], [None]):
+        with pytest.raises(ValueError, match="exclusion"):
+            execution.submit_slurm(path, tmp_path, {"exclude_nodes": nodes}, dry_run=True)
+    runner = Mock(side_effect=[subprocess.CompletedProcess([], 0, "", ""),
+                               subprocess.CompletedProcess([], 0, "123|NODE_FAIL|1:0|15|node4\n", "")])
+    monkeypatch.setattr(execution.subprocess, "run", runner)
+    status = execution.poll_slurm("123")
+    assert (status["node_list"], status["exit_code"]) == ("node4", "1:0")
+
+
+def test_terminal_queue_row_waits_for_parent_accounting(monkeypatch):
+    queued = subprocess.CompletedProcess([], 0, "123|NODE_FAIL|node4\n", "")
+    runner = Mock(side_effect=[
+        queued, subprocess.CompletedProcess([], 0, "123.batch|FAILED|1:0|10|node4\n", ""),
+        queued, subprocess.CompletedProcess([], 0, "123|NODE_FAIL|1:0|10|node4\n", ""),
+    ])
+    monkeypatch.setattr(execution.subprocess, "run", runner)
+    assert execution.poll_slurm("123")["state"] == "UNKNOWN"
+    assert execution.poll_slurm("123")["node_list"] == "node4"
