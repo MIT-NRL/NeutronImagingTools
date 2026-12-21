@@ -239,6 +239,15 @@ def test_geometry_cache_replacement_preserves_native_and_volume_parents(recipe, 
     assert store.stage_path(second).exists()
     assert store.stage_path(third).exists()
     assert runner.prune_geometry_attenuation(tmp_path, third) == []
+    with pytest.raises(ValueError, match="saved reconstruction or slab"):
+        runner.delete_geometry_attenuation(tmp_path, second)
+    with pytest.raises(ValueError, match="geometry-specific"):
+        runner.delete_geometry_attenuation(tmp_path, runner.PREPARED_ATTENUATION)
+    runner.delete_geometry_attenuation(tmp_path, third)
+    assert not store.stage_path(third).exists()
+    assert store.stage_path(second).exists()
+    assert runner.attenuation_stage(recipe, tmp_path)["projections"].shape[0] > 0
+    assert store.stage_path(third).exists()
 
 
 def test_gridrec_batches_match_serial_trials_including_border(recipe, tmp_path, monkeypatch):

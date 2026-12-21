@@ -1631,18 +1631,43 @@ def _prune_geometry_attenuation(store, keep_name):
                 or stage["parent"] != parent or stage["identity"] in referenced
                 or "projections" not in stage["arrays"]):
             continue
-        path = store.directory_path(name)
-        expected = set(stage["arrays"]) | {"complete.json", "zarr.json"}
-        if (Path(stage["path"]) != path or path.is_symlink() or not path.is_dir()
-                or any(entry.name not in expected or entry.is_symlink() for entry in path.iterdir())):
+        try:
+            _remove_geometry_attenuation(store, stage)
+        except ValueError:
             continue
-        parked = store.root / f".deleting-geometry-{name}"
-        if parked.exists() or parked.is_symlink():
-            continue
-        path.rename(parked)
-        shutil.rmtree(parked)
         removed.append(name)
     return removed
+
+
+def _remove_geometry_attenuation(store, stage):
+    name = stage["name"]
+    path = store.directory_path(name)
+    expected = set(stage["arrays"]) | {"complete.json", "zarr.json"}
+    if (Path(stage["path"]) != path or path.is_symlink() or not path.is_dir()
+            or any(entry.name not in expected or entry.is_symlink() for entry in path.iterdir())):
+        raise ValueError("The geometry cache contains unexpected files or links.")
+    parked = store.root / f".deleting-geometry-{name}"
+    if parked.exists() or parked.is_symlink():
+        raise ValueError("An earlier deletion of this geometry cache is still present.")
+    path.rename(parked)
+    shutil.rmtree(parked)
+
+
+@_locked_run
+def delete_geometry_attenuation(run_dir, name):
+    """Delete one geometry-specific cache if no saved checkpoint depends on it."""
+    if not re.fullmatch(r"attenuation-[0-9a-f]{16}", name):
+        raise ValueError("Select a geometry-specific attenuation cache.")
+    store = StageStore(run_dir / "checkpoints")
+    if store.root.is_symlink():
+        raise ValueError("Geometry caches must be stored directly in this checkpoint directory.")
+    stage = store.manifest(name)
+    if (stage["parent"] != store.manifest("preprocessed")["identity"]
+            or "projections" not in stage["arrays"]):
+        raise ValueError("The geometry cache does not match the prepared dataset.")
+    if any(entry["parent"] == stage["identity"] for entry in store.list_stages()):
+        raise ValueError("A saved reconstruction or slab still requires this geometry cache.")
+    _remove_geometry_attenuation(store, {**stage, "name": name, "path": str(store.stage_path(name))})
 
 
 @_locked_run
