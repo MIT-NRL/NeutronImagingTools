@@ -295,22 +295,38 @@ def _job_id(value):
     return value
 
 
+def _slurm_runtime(value):
+    """Convert squeue %M (MM:SS, HH:MM:SS or D-HH:MM:SS) to seconds."""
+    match = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):([0-5]\d)", value.strip())
+    if not match:
+        return None
+    days, hours, minutes, seconds = map(int, match.groups("0"))
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
 def poll_slurm(job_id):
     """Read queue state, falling back to accounting for completed jobs."""
     job_id = _job_id(job_id)
-    queue = subprocess.run(["squeue", "--noheader", "--jobs", job_id, "--format=%i|%T|%R"],
+    queue = subprocess.run(["squeue", "--noheader", "--jobs", job_id, "--format=%i|%T|%M|%R"],
                            capture_output=True, text=True, timeout=15)
     # Slurm can return an error instead of an empty queue once the controller
     # drops a finished job. Accounting retains its final state and exit code.
     if queue.returncode and "invalid job id" not in queue.stderr.lower():
         queue.check_returncode()
-    rows = [line.split("|", 2) for line in queue.stdout.splitlines() if line.strip()]
+    rows = [line.split("|", 3) for line in queue.stdout.splitlines() if line.strip()]
     # Terminal queue entries can linger briefly. Wait for accounting so
     # recovery has the failed node and the application exit code.
     if rows and rows[0][1].strip() not in {"NODE_FAIL", "FAILED", "TIMEOUT"}:
-        return {"job_id": job_id, "source": "squeue", "jobs": [
-            {"job_id": row[0].strip(), "state": row[1].strip(), "reason": row[2].strip()} for row in rows],
+        result = {"job_id": job_id, "source": "squeue", "jobs": [
+            {"job_id": row[0].strip(), "state": row[1].strip(), "reason": row[-1].strip()} for row in rows],
             "state": rows[0][1].strip()}
+        if result["state"] == "PENDING":
+            result["elapsed_seconds"] = 0
+        elif len(rows[0]) == 4:
+            elapsed = _slurm_runtime(rows[0][2])
+            if elapsed is not None:
+                result["elapsed_seconds"] = elapsed
+        return result
     accounting = subprocess.run(["sacct", "--noheader", "--parsable2", "--jobs", job_id,
                                  "--format=JobIDRaw,State,ExitCode,ElapsedRaw,NodeList"],
                                 capture_output=True, text=True, check=True, timeout=15)

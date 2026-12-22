@@ -348,3 +348,17 @@ def test_terminal_queue_row_waits_for_parent_accounting(monkeypatch):
     monkeypatch.setattr(execution.subprocess, "run", runner)
     assert execution.poll_slurm("123")["state"] == "UNKNOWN"
     assert execution.poll_slurm("123")["node_list"] == "node4"
+
+
+@pytest.mark.parametrize("state,runtime,seconds", [
+    ("PENDING", "00:00", 0), ("RUNNING", "22:13", 1333),
+    ("RUNNING", "03:02:01", 10921), ("RUNNING", "1-00:02:03", 86523),
+    ("RUNNING", "N/A", None),
+])
+def test_live_slurm_runtime_excludes_queue_delay(monkeypatch, state, runtime, seconds):
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, f"123|{state}|{runtime}|node4\n", ""))
+    monkeypatch.setattr(execution.subprocess, "run", runner)
+    result = execution.poll_slurm("123")
+    assert "--format=%i|%T|%M|%R" in runner.call_args.args[0]
+    assert result.get("elapsed_seconds") == seconds
+    assert result["jobs"][0]["reason"] == "node4"
