@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.10 - 2026-12-22
+
+- Retain final prepared scans and reclaim shared preprocessing caches. Delete
+  unused geometry attenuation caches individually.
+- Report live Slurm runtime, failed nodes and exit details. Support excluding
+  failed nodes from replacement jobs.
+
 ## 0.2.9 - 2026-12-18
 
 - Fit five rigid pose parameters per parallel-beam projection with optional
