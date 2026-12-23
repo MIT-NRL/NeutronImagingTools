@@ -1106,3 +1106,50 @@ def test_sparse_invalid_references_repaired_before_dose_and_resume(recipe, tmp_p
     monkeypatch.setattr(runner, 'NORMALIZATION_POLICY', {**runner.NORMALIZATION_POLICY, 'version': 999})
     with pytest.raises(ValueError, match='identity mismatch'):
         runner.prepare_recipe(recipe, run_dir=run_dir)
+
+
+@pytest.mark.parametrize("mode,sizes", [("grouped", [4, 4, 2]), ("global", [10])])
+@pytest.mark.parametrize("method", ["RWLS", "SIRT", "MLTR", "ASDPOCS"])
+def test_shared_solve_checkpoint(recipe, tmp_path, monkeypatch, mode, sizes, method):
+    from neutron_imaging_tools import reconstruction
+    from neutron_imaging_tools.workflow import validate_recipe
+
+    recipe["reconstruction"].update(
+        method=method, chunk_size=1, pad_each=2, chunk_mode=mode,
+    )
+    calls = []
+
+    def setup(*args):
+        return SimpleNamespace(get_numZ=lambda: 10, get_numY=lambda: 12, get_numX=lambda: 12), {}
+
+    def solve(model, projections, **kwargs):
+        z, size = kwargs["slice_start"], kwargs["chunk_size"]
+        assert kwargs["iterative_method"] == method
+        assert kwargs["projector_batch"] == 1 and kwargs["pad_each"] == 2
+        calls.append(size)
+        volume = np.broadcast_to(np.arange(z, z + size, dtype="f")[:, None, None], (size, 12, 12))
+        return SimpleNamespace(recon_core=volume)
+
+    monkeypatch.setattr(runner, "_leap_setup", setup)
+    monkeypatch.setattr(reconstruction, "reconstruct_leap_chunk", solve)
+    directory = tmp_path / "run"
+    summary = runner.run_recipe(recipe, run_dir=directory)
+    volume = StageStore(directory / "checkpoints").open_stage(summary["stage"], verify_data=True)
+    np.testing.assert_array_equal(volume["volume"][:, 0, 0], np.arange(10))
+    assert runner.reconstruct_recipe(recipe, directory)["resumed"]
+    assert calls == sizes
+    recipe["reconstruction"]["chunk_mode"] = "invalid"
+    with pytest.raises(ValueError, match="chunk_mode"):
+        validate_recipe(recipe)
+
+
+def test_reference_weight_formula():
+    from neutron_imaging_tools.reconstruction import _reference_weights
+
+    model = SimpleNamespace(BlurFilter2D=lambda g, width: None,
+                            expNeg=lambda g: np.exp(-g, out=g))
+    g = np.array([[[0, -np.log(.1)]]], dtype="f")
+    weights = _reference_weights(model, g, (.01, 15, 15))
+    np.testing.assert_allclose(weights[0, 0, 0], 1, rtol=1e-6)
+    assert 0 < weights[0, 0, 1] < .1
+    assert not np.shares_memory(g, weights)

@@ -1936,6 +1936,14 @@ def _leap_setup(recipe, run_dir, group):
     return model, info
 
 
+def _rwls_noise(recipe):
+    ratio = recipe["reconstruction"].get("rwls_noise_ratio")
+    if ratio is None:
+        return None
+    sources = recipe["input"]
+    return ratio, len(sources["white_files"]), len(sources["dark_files"])
+
+
 def _filters(recipe):
     settings = recipe["reconstruction"]["regularization"]
     if not settings and recipe["reconstruction"]["method"].upper() != "RWLS + TV":
@@ -2001,6 +2009,7 @@ def preview_recipe(recipe, run_dir, rows, *, progress=None, cancel_event=None, c
                 iterative_method=method,
                 num_iter=recipe["reconstruction"]["num_iter"] if method != "FBP" else 0,
                 filters=_filters(recipe),
+                rwls_noise=_rwls_noise(recipe),
                 preconditioner=recipe["reconstruction"].get("preconditioner", "SQS"),
                 host_memory_budget_gb=recipe["execution"]["memory_gb"],
                 progress=lambda fraction, message: _emit(
@@ -2159,8 +2168,13 @@ def reconstruct_recipe(
     written = 0
     pending = None
     try:
-        chunk = recipe["reconstruction"]["chunk_size"]
-        method = recipe["reconstruction"]["method"].upper().split(" +")[0]
+        recon = recipe["reconstruction"]
+        batch = recon["chunk_size"]
+        mode = recon.get("chunk_mode", "independent")
+        # Checkpoint one complete solve. Never resume partway through a shared
+        # optimization or add padding between its GPU projector jobs.
+        chunk = {"independent": batch, "grouped": 4 * batch, "global": stop - start}[mode]
+        method = recon["method"].upper().split(" +")[0]
         for z in range(start, stop, chunk):
             _cancel(cancel_event)
             size = min(chunk, stop - z)
@@ -2173,7 +2187,9 @@ def reconstruct_recipe(
                     group["projections"],
                     slice_start=z,
                     chunk_size=size,
-                    pad_each=recipe["reconstruction"]["pad_each"],
+                    projector_batch=batch if mode != "independent" else None,
+                    rwls_noise=_rwls_noise(recipe),
+                    pad_each=recon["pad_each"],
                     iterative_method=method,
                     num_iter=recipe["reconstruction"]["num_iter"]
                     if method != "FBP"

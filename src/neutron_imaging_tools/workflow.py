@@ -408,7 +408,7 @@ def validate_recipe(recipe):
         },
         "geometry": {"pixel_height_mm", "center_row", "pitch_deg", "motion_shift_px", "rigid_alignment"},
         "preparation": {"raw_filter_scope"},
-        "reconstruction": {"xy_crop"},
+        "reconstruction": {"xy_crop", "chunk_mode", "rwls_noise_ratio"},
         "execution": {"gpu_type", "gpu_types"},
     }
     for section in (
@@ -578,6 +578,22 @@ def validate_recipe(recipe):
         raise ValueError(f"Unsupported reconstruction.method {method!r} for {backend}")
     if recon["preconditioner"] not in (None, "NONE", "SQS", "RAMP", "SARR"):
         raise ValueError("Unsupported reconstruction.preconditioner")
+    mode = recon.get("chunk_mode", "independent")
+    if mode not in ("independent", "grouped", "global"):
+        raise ValueError("reconstruction.chunk_mode must be independent, grouped or global")
+    if mode == "independent":
+        # Preserve the identity of existing independent checkpoints.
+        recon.pop("chunk_mode", None)
+    elif backend != "leap" or method.upper() == "FBP":
+        raise ValueError("Shared chunk modes require an iterative LEAP method")
+    if "rwls_noise_ratio" in recon:
+        ratio = recon["rwls_noise_ratio"]
+        if (backend != "leap" or not method.upper().startswith("RWLS")
+                or isinstance(ratio, bool) or not isinstance(ratio, (float, int))
+                or not np.isfinite(ratio) or ratio < 0):
+            raise ValueError("rwls_noise_ratio requires LEAP RWLS and a finite nonnegative ratio")
+        if min(len(result["input"][key]) for key in ("white_files", "dark_files")) < 3:
+            raise ValueError("Reference weighting requires at least three whites and three darks")
     regularization = recon["regularization"]
     if not isinstance(regularization, dict) or set(regularization) - {"beta", "delta"}:
         raise ValueError("reconstruction.regularization supports beta and delta only")

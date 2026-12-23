@@ -1878,6 +1878,27 @@ def _resolve_leap_filters(filters, model):
     return resolved
 
 
+def _reference_weights(model, projections, noise):
+    """Approximate inverse log-variance normalized to 1 at open beam.
+
+    a is dark variance relative to open-beam shot variance. The shared
+    dark estimate contributes (1-T)^2, since it enters both differences.
+    Use LEAP's usual smoothed transmission and bound temporary storage.
+    """
+    a, whites, darks = noise
+    c, d = (1 + a) / whites, a / darks
+    weights = np.array(projections, dtype=np.float32, order="C", copy=True)
+    model.BlurFilter2D(weights, 3.0)
+    model.expNeg(weights)
+    for view in weights:
+        denominator = view + a + c * view**2 + d * (1 - view)**2
+        np.maximum(denominator, np.finfo(np.float32).tiny, out=denominator)
+        view[:] = (1 + a + c) * view**2 / denominator
+        if not np.isfinite(view).all():
+            raise ValueError("Nonfinite reference weights. Check the attenuation data.")
+    return weights
+
+
 def run_leap_iterative_method(
     model,
     proj_chunk,
@@ -1954,6 +1975,8 @@ def reconstruct_leap_chunk(
     filters=None,
     preconditioner="SQS",
     keep_fbp=False,
+    projector_batch=None,
+    rwls_noise=None,
     fbp_preview_slice=None,
     host_memory_budget_gb=None,
     progress=None,
@@ -1969,6 +1992,8 @@ def reconstruct_leap_chunk(
     diagnostics, avoiding the full-volume copy made by ``keep_fbp=True``.
     ``host_memory_budget_gb`` bounds host working memory before the detector
     crop and volume allocations, using this slab's actual detector row support.
+    With projector_batch set, one solver owns the entire padded slab in RAM.
+    LEAP can split the GPU projection work without restarting the optimizer.
     ``progress`` receives a fraction and message at each phase and at the
     start of each iteration reported by LEAP. ``cancel_event`` is checked
     between phases and at iteration boundaries where LEAP can safely stop.
@@ -2020,6 +2045,14 @@ def reconstruct_leap_chunk(
 
     chunk_model = leap.tomographicModels()
     chunk_model.copy_parameters(model)
+    if projector_batch is not None:
+        if not isinstance(projector_batch, int) or isinstance(projector_batch, bool) or projector_batch < 1:
+            raise ValueError("projector_batch must be a positive integer")
+        if not refine:
+            raise ValueError("A projector batch requires an iterative solve")
+        limit = getattr(chunk_model, "set_maxSlicesForChunking", None)
+        if limit is None or not limit(projector_batch):
+            raise RuntimeError("LEAP cannot set the requested GPU projector batch size")
     # Native parallel-beam geometry requires numZ == numRows in LEAP. A
     # mathematically equivalent modular model permits arbitrary padded slabs.
     if chunk_model.get_geometry() == "PARALLEL":
@@ -2046,6 +2079,12 @@ def reconstruct_leap_chunk(
         volume_bytes = 4 * num_z_expanded * chunk_model.get_numY() * chunk_model.get_numX()
         projection_copies, volume_copies = (4, 6) if refine else (3, 3)
         working_bytes = projection_copies * projection_bytes + volume_copies * volume_bytes
+        if projector_batch is not None:
+            from .preparation_memory import shared_leap_bytes
+
+            working_bytes = shared_leap_bytes(
+                method, volume_bytes, projection_bytes, regularized=filters is not None
+            )
         available = preparation_available_bytes(host_memory_budget_gb)
         if working_bytes > available:
             raise MemoryError(
@@ -2083,6 +2122,12 @@ def reconstruct_leap_chunk(
 
     if refine:
         update(0.15, f"Starting LEAP {method} ({num_iter} iterations)")
+
+        if rwls_noise is not None:
+            if method != "RWLS" or "W" in iterative_kwargs:
+                raise ValueError("Reference weights require RWLS without explicit W")
+            iterative_kwargs["W"] = _reference_weights(chunk_model, proj_chunk, rwls_noise)
+            check_canceled()
 
         def solve():
             return run_leap_iterative_method(

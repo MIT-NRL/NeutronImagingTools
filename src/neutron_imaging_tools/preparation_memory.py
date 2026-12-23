@@ -160,3 +160,20 @@ def application_headroom(budget_bytes, limits=None, resident=None):
     if available < reserve:
         return min(remaining, available // 2)
     return remaining
+
+
+def shared_leap_bytes(method, volume_bytes, projection_bytes, *, regularized=False):
+    """Estimate a shared CPU-resident solve, including arithmetic temporaries.
+
+    LEAP 1.26, one subset. RWLS retains the iterate, gradients, direction,
+    preconditioner and preconditioned gradient. SIRT and MLTR need fewer
+    simultaneous volumes. Include extra work arrays for TV gradients.
+    """
+    method = method.upper()
+    volumes, projections = {
+        "SIRT": (5, 5), "MLTR": (6, 6), "ASDPOCS": (8, 6),
+        "RWLS": (8, 6), "RWLS + TV": (8, 6),
+    }[method]
+    if method == "RWLS + TV" or (regularized and method in ("RWLS", "MLTR")):
+        volumes += 2
+    return volumes * volume_bytes + projections * projection_bytes
